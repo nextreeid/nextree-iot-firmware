@@ -1,0 +1,203 @@
+/*
+ * NextreeIoT — library ESP32 untuk Nextree IoT Cloud (https://console.nextree.id)
+ *
+ * - Pairing lewat portal WiFi (SoftAP "Nextree-XXXX") atau kredensial manual.
+ * - Data live ke Firebase RTDB, perintah kontrol (relay) lewat streaming SSE.
+ * - Riwayat dikirim berkala ke /api/device/ingest (store & forward saat offline).
+ *
+ * Dependensi: ArduinoJson v7. Core: Arduino-ESP32 2.x / 3.x / 4.x.
+ */
+#pragma once
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <functional>
+#include <vector>
+
+#ifndef NEXTREE_API_URL
+#define NEXTREE_API_URL "https://api.nextree.id"
+#endif
+
+#define NEXTREE_IOT_VERSION "0.1.0"
+
+/** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
+#ifndef NEXTREE_MAX_PENDING_SAMPLES
+#define NEXTREE_MAX_PENDING_SAMPLES 120
+#endif
+
+enum class NextreeState : uint8_t {
+	Idle,
+	Provisioning,   // portal WiFi aktif, menunggu pengguna
+	ConnectingWiFi,
+	Pairing,
+	Authenticating,
+	Online,
+	Offline,        // WiFi/Cloud terputus — data ditahan, mencoba ulang
+	Suspended       // device dinonaktifkan / langganan tidak aktif — mencoba ulang berkala
+};
+
+const char *nextreeStateName(NextreeState s);
+
+using NextreeControlHandler = std::function<void(JsonVariantConst value)>;
+using NextreeStateHandler = std::function<void(NextreeState state)>;
+
+/** Timer sederhana non-blocking: `if (timer.ready()) { ... }`. */
+class NextreeTimer {
+public:
+	explicit NextreeTimer(uint32_t intervalMs) : _interval(intervalMs) {}
+	bool ready() {
+		uint32_t now = millis();
+		if (_first || now - _last >= _interval) {
+			_first = false;
+			_last = now;
+			return true;
+		}
+		return false;
+	}
+	void setInterval(uint32_t ms) { _interval = ms; }
+
+private:
+	uint32_t _interval;
+	uint32_t _last = 0;
+	bool _first = true;
+};
+
+class NextreeIoT {
+public:
+	NextreeIoT();
+
+	// ------------------------------------------------------------ konfigurasi (sebelum begin)
+	/** WiFi tetap. Tanpa ini, WiFi diambil dari portal (disimpan di NVS). */
+	void setWiFi(const char *ssid, const char *password);
+	/** Kredensial manual dari console (Device → Kredensial Manual). Tanpa ini, pairing lewat portal. */
+	void setCredentials(const char *deviceId, const char *deviceSecret);
+	void setApiUrl(const char *url);
+	void setFirmwareVersion(const char *version);
+	/**
+	 * Root CA (PEM) untuk verifikasi TLS. Bila tidak diisi, koneksi TLS TIDAK memverifikasi sertifikat
+	 * (mudah untuk mulai, tetapi rawan penyadapan di jaringan tidak tepercaya). Lihat README.
+	 */
+	void setRootCA(const char *pem);
+	/** Tombol reset pabrik (tahan `holdMs`). Default GPIO0 (BOOT), 5 detik. `-1` = nonaktif. */
+	void setResetButton(int pin, uint32_t holdMs = 5000);
+	/** Prefix nama SoftAP portal (default "Nextree" → "Nextree-A1B2"). */
+	void setPortalName(const char *prefix);
+	/** Tulis balik nilai kontrol ke `state` setelah handler dijalankan (default true). */
+	void setAutoAck(bool enabled);
+
+	void onControl(const char *key, NextreeControlHandler handler);
+	void onStateChange(NextreeStateHandler handler);
+
+	// ------------------------------------------------------------------- siklus hidup
+	/** Hubungkan WiFi, pairing/autentikasi, mulai streaming. Membuka portal bila perlu (blocking). */
+	bool begin();
+	/** Panggil sesering mungkin di `loop()` — hindari `delay()` panjang. */
+	void loop();
+
+	// ------------------------------------------------------------------------ data
+	void write(const char *key, float value);
+	void write(const char *key, double value) { write(key, (float)value); }
+	void write(const char *key, int value);
+	void write(const char *key, long value) { write(key, (int)value); }
+	void write(const char *key, unsigned int value) { write(key, (int)value); }
+	void write(const char *key, bool value);
+	void write(const char *key, const char *value);
+	void write(const char *key, const String &value) { write(key, value.c_str()); }
+	/** Kirim semua nilai yang ditulis sejak flush terakhir (1 update RTDB + 1 sampel riwayat). */
+	bool flush();
+
+	// ---------------------------------------------------------------------- status
+	NextreeState state() const { return _state; }
+	bool connected() const { return _state == NextreeState::Online; }
+	const String &deviceId() const { return _deviceId; }
+	uint32_t ingestIntervalSec() const { return _ingestIntervalSec; }
+	size_t pendingSamples() const { return _samples.size(); }
+
+	/** Hapus WiFi & kredensial dari NVS lalu restart (kembali ke mode pairing). */
+	void factoryReset();
+
+private:
+	struct ControlHandler {
+		String key;
+		NextreeControlHandler fn;
+	};
+
+	// konfigurasi
+	String _apiUrl = NEXTREE_API_URL;
+	String _fw = "0.0.0";
+	String _wifiSsid, _wifiPass;
+	bool _wifiFixed = false;
+	String _deviceId, _deviceSecret;
+	bool _credsFixed = false;
+	const char *_rootCA = nullptr;
+	int _resetPin = 0;
+	uint32_t _resetHoldMs = 5000;
+	String _portalPrefix = "Nextree";
+	bool _autoAck = true;
+	std::vector<ControlHandler> _handlers;
+	NextreeStateHandler _stateHandler;
+
+	// sesi cloud
+	NextreeState _state = NextreeState::Idle;
+	String _apiKey, _dbUrl, _dbHost;
+	String _idToken, _refreshToken;
+	uint32_t _tokenExpiresAt = 0;   // millis
+	uint32_t _configFetchedAt = 0;  // millis
+	uint32_t _heartbeatSec = 30;
+	uint32_t _ingestIntervalSec = 60;
+	uint32_t _configVersion = 0;
+	String _pathState, _pathControl, _pathStatus;
+
+	// data
+	JsonDocument _pending;
+	std::vector<String> _samples;   // JSON {"ts":..,"data":{..}}
+	uint32_t _lastIngest = 0;
+	uint32_t _ingestBackoffUntil = 0;
+	uint32_t _lastHeartbeat = 0;
+	uint32_t _lastRetry = 0;
+	uint32_t _retryDelay = 5000;
+	uint32_t _resetPressedAt = 0;
+
+	// streaming kontrol (SSE)
+	WiFiClientSecure _stream;
+	bool _streamOpen = false;
+	bool _streamChunked = false;
+	long _chunkRemaining = 0;
+	String _line, _event;
+	uint32_t _streamLastData = 0;
+	JsonDocument _controlCache;
+
+	Preferences _prefs;
+
+	void setState(NextreeState s);
+	void loadPrefs();
+	bool connectWiFi(uint32_t timeoutMs);
+	void runPortal(const String &message);
+	bool pair(const String &code);
+	bool authenticate();
+	bool signInWithCustomToken(const String &customToken);
+	bool refreshIdToken();
+	bool ensureToken();
+	void handleAuthFailure(int status, const String &body);
+
+	void secure(WiFiClientSecure &client);
+	int request(const String &url, const char *method, const String &body, String &response, const char *contentType = "application/json", const char *authorization = nullptr);
+	String rtdbUrl(const String &path, bool silent);
+	bool rtdbPatch(const String &path, const String &json);
+
+	bool openStream();
+	void closeStream();
+	void pollStream();
+	void handleStreamLine(const String &line);
+	void handleStreamEvent(const String &event, const String &data);
+	void applyControl(const String &key, JsonVariantConst value, bool force);
+
+	void sendHeartbeat(bool online);
+	void pushSample(const String &dataJson);
+	void sendIngest();
+	uint64_t epochMs() const;
+	void checkResetButton();
+};
