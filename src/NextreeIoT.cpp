@@ -3,6 +3,8 @@
 #include <HTTPClient.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <sys/time.h>
 
 #define NX_LOG(fmt, ...) Serial.printf("[Nextree] " fmt "\n", ##__VA_ARGS__)
@@ -12,6 +14,8 @@ static const uint32_t CONFIG_REFRESH_MS = 6UL * 3600UL * 1000UL;  // ambil ulang
 static const uint32_t STREAM_IDLE_MS = 90UL * 1000UL;              // RTDB kirim keep-alive ±30 dtk
 static const uint32_t PORTAL_TIMEOUT_MS = 15UL * 60UL * 1000UL;
 static const size_t MAX_LINE = 4096;
+static const uint8_t OTA_MAX_TRIES = 5;                            // termasuk percobaan yang terputus restart
+static const uint32_t OTA_DEFER_MS = 60UL * 1000UL;                // onOtaRequest() menolak → tanya lagi
 
 const char *nextreeStateName(NextreeState s) {
 	switch (s) {
@@ -23,6 +27,7 @@ const char *nextreeStateName(NextreeState s) {
 		case NextreeState::Online: return "online";
 		case NextreeState::Offline: return "offline";
 		case NextreeState::Suspended: return "suspended";
+		case NextreeState::Updating: return "updating";
 	}
 	return "?";
 }
@@ -56,6 +61,9 @@ void NextreeIoT::setResetButton(int pin, uint32_t holdMs) {
 }
 void NextreeIoT::setPortalName(const char *prefix) { _portalPrefix = prefix; }
 void NextreeIoT::setAutoAck(bool enabled) { _autoAck = enabled; }
+void NextreeIoT::setOta(bool enabled) { _otaEnabled = enabled; }
+void NextreeIoT::onOtaRequest(NextreeOtaRequestHandler handler) { _otaRequestHandler = handler; }
+void NextreeIoT::onOtaProgress(NextreeOtaProgressHandler handler) { _otaProgressHandler = handler; }
 
 void NextreeIoT::onControl(const char *key, NextreeControlHandler handler) {
 	_handlers.push_back({String(key), handler});
@@ -161,6 +169,16 @@ void NextreeIoT::loop() {
 		_retryDelay = openStream() ? 5000 : min<uint32_t>(_retryDelay * 2, 60000);
 	}
 	pollStream();
+
+	if (!_otaConfirmed && now - _otaConfirmFrom >= _otaConfirmWait) confirmOtaBoot();
+	if (_otaEnabled) {
+		if (_otaCheck) {
+			_otaCheck = false;
+			fetchOtaOffer();
+		}
+		if (_ota.id.length() && millis() - _otaRetryFrom >= _otaRetryWait) runOta();
+		if (_state != NextreeState::Online) return;
+	}
 
 	if (now - _lastHeartbeat > _heartbeatSec * 1000UL) sendHeartbeat(true);
 	if (!_samples.empty() && now - _lastIngest > _ingestIntervalSec * 1000UL && now > _ingestBackoffUntil) sendIngest();
@@ -404,6 +422,7 @@ bool NextreeIoT::authenticate() {
 	_pathControl = dev["paths"]["control"].as<String>();
 	_pathStatus = dev["paths"]["status"].as<String>();
 	_configFetchedAt = millis();
+	parseOtaOffer(data["ota"]);
 
 	if (!signInWithCustomToken(data["token"].as<String>())) {
 		setState(NextreeState::Offline);
@@ -632,7 +651,14 @@ void NextreeIoT::handleStreamEvent(const String &event, const String &data) {
 
 	if (path == "/") {
 		if (!payload.is<JsonObjectConst>()) return;
-		for (JsonPairConst kv : payload.as<JsonObjectConst>()) applyControl(String(kv.key().c_str()), kv.value(), snapshot);
+		for (JsonPairConst kv : payload.as<JsonObjectConst>()) {
+			if (strcmp(kv.key().c_str(), "_ota") == 0) _otaCheck = true;  // update dikirim / dibatalkan dari console
+			else applyControl(String(kv.key().c_str()), kv.value(), snapshot);
+		}
+		return;
+	}
+	if (path == "/_ota" || path.startsWith("/_ota/")) {
+		_otaCheck = true;
 		return;
 	}
 	// "/relay1" (put) atau "/relay1" + objek (patch bertingkat — hanya level pertama yang dipakai).
@@ -716,7 +742,7 @@ void NextreeIoT::sendIngest() {
 		body += _samples[i];
 	}
 	body += "]}";
-	String auth = "Bearer " + _deviceId + "." + _deviceSecret;
+	String auth = deviceAuth();
 	String resp;
 	int status = request(_apiUrl + "/api/device/ingest", "POST", body, resp, "application/json", auth.c_str());
 
@@ -764,4 +790,233 @@ void NextreeIoT::factoryReset() {
 	_prefs.end();
 	delay(300);
 	ESP.restart();
+}
+
+String NextreeIoT::deviceAuth() const { return "Bearer " + _deviceId + "." + _deviceSecret; }
+
+// ============================================================================== OTA
+
+namespace {
+/** Stream tujuan `HTTPClient::writeToStream` (menangani chunked) → tulis ke partisi OTA. */
+class OtaSink : public Stream {
+public:
+	OtaSink(size_t total, const NextreeOtaProgressHandler &progress) : _total(total), _progress(progress) {}
+	size_t written = 0;
+
+	size_t write(uint8_t b) override { return write(&b, 1); }
+	size_t write(const uint8_t *buf, size_t len) override {
+		size_t n = Update.write(const_cast<uint8_t *>(buf), len);
+		written += n;
+		uint8_t pct = _total ? (uint8_t)(written * 100 / _total) : 0;
+		if (pct != _lastPct) {
+			_lastPct = pct;
+			if (pct % 10 == 0) NX_LOG("OTA: %u%%", pct);
+			if (_progress) _progress(written, _total);
+		}
+		return n;
+	}
+	int available() override { return 0; }
+	int read() override { return -1; }
+	int peek() override { return -1; }
+	void flush() {}
+
+private:
+	size_t _total;
+	const NextreeOtaProgressHandler &_progress;
+	uint8_t _lastPct = 0;
+};
+}  // namespace
+
+void NextreeIoT::parseOtaOffer(JsonVariantConst offer) {
+	if (!offer["id"].is<const char *>()) {
+		if (_ota.id.length()) NX_LOG("OTA: update %s dibatalkan", _ota.version.c_str());
+		_ota = OtaOffer();
+		return;
+	}
+	String id = offer["id"].as<String>();
+	if (id != _ota.id) {
+		NX_LOG("OTA: firmware %s tersedia", offer["version"] | "?");
+		_otaRetryWait = 0;  // tawaran baru → jangan tunggu jeda percobaan sebelumnya
+	}
+	_ota.id = id;
+	_ota.version = offer["version"] | "";
+	_ota.md5 = offer["md5"] | "";
+	_ota.url = offer["url"] | "";
+	_ota.size = offer["size"] | 0;
+}
+
+/** Ambil tawaran terbaru dari server. `false` = gagal menghubungi (tawaran lama dipertahankan). */
+bool NextreeIoT::fetchOtaOffer() {
+	String resp;
+	String auth = deviceAuth();
+	int status = request(_apiUrl + "/api/device/ota", "GET", "", resp, nullptr, auth.c_str());
+	if (status != 200) {
+		NX_LOG("OTA: cek update gagal (HTTP %d)", status);
+		return false;
+	}
+	JsonDocument doc;
+	if (deserializeJson(doc, resp)) return false;
+	parseOtaOffer(doc["data"]);
+	return true;
+}
+
+bool NextreeIoT::reportOta(const String &firmwareId, const char *status, const String &message) {
+	JsonDocument req;
+	req["firmwareId"] = firmwareId;
+	req["status"] = status;
+	if (message.length()) req["message"] = message;
+	req["fw"] = _fw;
+	String body, resp;
+	serializeJson(req, body);
+	String auth = deviceAuth();
+	int code = request(_apiUrl + "/api/device/ota/status", "POST", body, resp, "application/json", auth.c_str());
+	if (code != 200) NX_LOG("OTA: lapor status %s gagal (HTTP %d)", status, code);
+	return code == 200;
+}
+
+static void clearOtaTries(Preferences &prefs) {
+	prefs.begin(PREFS_NS, false);
+	prefs.remove("ota_tid");
+	prefs.remove("ota_try");
+	prefs.end();
+}
+
+void NextreeIoT::runOta() {
+	// Pastikan update belum dibatalkan / diganti sejak tawaran diterima.
+	if (!fetchOtaOffer()) {
+		_otaRetryFrom = millis();
+		_otaRetryWait = 30000UL;
+		return;
+	}
+	if (_ota.id.isEmpty()) return;
+	const OtaOffer offer = _ota;
+
+	if (_otaRequestHandler && !_otaRequestHandler(offer.version.c_str())) {
+		_otaRetryFrom = millis();
+		_otaRetryWait = OTA_DEFER_MS;
+		return;
+	}
+
+	// Batasi percobaan (tersimpan di NVS agar crash / mati listrik di tengah unduhan tidak berulang tanpa akhir).
+	_prefs.begin(PREFS_NS, false);
+	uint8_t tries = _prefs.getString("ota_tid", "") == offer.id ? _prefs.getUChar("ota_try", 0) : 0;
+	if (tries < OTA_MAX_TRIES) {
+		_prefs.putString("ota_tid", offer.id);
+		_prefs.putUChar("ota_try", tries + 1);
+	}
+	_prefs.end();
+	if (tries >= OTA_MAX_TRIES) {
+		reportOta(offer.id, "failed", "Gagal mengunduh " + String(OTA_MAX_TRIES) + " kali — periksa koneksi lalu kirim ulang");
+		clearOtaTries(_prefs);
+		_ota = OtaOffer();
+		return;
+	}
+
+	NX_LOG("OTA: memasang firmware %s (%u byte), percobaan %u", offer.version.c_str(), (unsigned)offer.size, tries + 1);
+	reportOta(offer.id, "downloading", "");
+	closeStream();
+	setState(NextreeState::Updating);
+
+	String error;
+	bool permanent = false;
+	if (downloadAndFlash(offer, error, permanent)) {
+		_prefs.begin(PREFS_NS, false);
+		_prefs.putString("ota_id", offer.id);  // dilaporkan "success" oleh firmware baru setelah online
+		_prefs.end();
+		clearOtaTries(_prefs);
+		reportOta(offer.id, "installed", "");
+		if (!_samples.empty()) sendIngest();  // riwayat di RAM hilang saat restart
+		NX_LOG("OTA: selesai, restart...");
+		delay(500);
+		ESP.restart();
+	}
+
+	NX_LOG("OTA gagal: %s", error.c_str());
+	if (permanent) {
+		reportOta(offer.id, "failed", error);
+		clearOtaTries(_prefs);
+		_ota = OtaOffer();
+	} else {
+		_otaRetryFrom = millis();
+		_otaRetryWait = (30000UL << tries);  // 30 dtk, 1, 2, 4 menit
+	}
+	_retryDelay = 5000;
+	setState(NextreeState::Online);  // stream kontrol dibuka lagi di loop()
+}
+
+bool NextreeIoT::downloadAndFlash(const OtaOffer &offer, String &error, bool &permanent) {
+	if (offer.size == 0 || offer.url.isEmpty()) {
+		error = "tawaran update tidak lengkap";
+		permanent = true;
+		return false;
+	}
+	WiFiClientSecure client;
+	secure(client);
+	HTTPClient http;
+	http.setTimeout(20000);
+	http.setReuse(false);
+	if (!http.begin(client, _apiUrl + offer.url)) {
+		error = "URL unduhan tidak valid";
+		permanent = true;
+		return false;
+	}
+	String auth = deviceAuth();
+	http.addHeader("Authorization", auth);
+	int code = http.GET();
+	if (code != 200) {
+		error = "unduhan gagal (HTTP " + String(code) + ")";
+		permanent = code == 404;
+		http.end();
+		return false;
+	}
+	int length = http.getSize();
+	if (length > 0 && (size_t)length != offer.size) {
+		error = "ukuran file tidak cocok (" + String(length) + " / " + String((unsigned)offer.size) + " byte)";
+		http.end();
+		return false;
+	}
+	if (!Update.begin(offer.size, U_FLASH)) {
+		error = String("partisi OTA tidak cukup / tidak ada (") + Update.errorString() + ") — gunakan skema partisi dengan OTA";
+		permanent = true;
+		http.end();
+		return false;
+	}
+	if (offer.md5.length() == 32) Update.setMD5(offer.md5.c_str());
+
+	OtaSink sink(offer.size, _otaProgressHandler);
+	int result = http.writeToStream(&sink);
+	http.end();
+	if (result < 0 || sink.written != offer.size) {
+		Update.abort();
+		error = "unduhan terputus (" + String((unsigned)sink.written) + " / " + String((unsigned)offer.size) + " byte)";
+		return false;
+	}
+	if (!Update.end()) {
+		error = String("verifikasi firmware gagal: ") + Update.errorString();
+		permanent = true;
+		return false;
+	}
+	return true;
+}
+
+/** Setelah restart OTA: tandai image valid (bila rollback aktif) lalu lapor "success" ke server. */
+void NextreeIoT::confirmOtaBoot() {
+	esp_ota_mark_app_valid_cancel_rollback();
+	_prefs.begin(PREFS_NS, true);
+	String id = _prefs.getString("ota_id", "");
+	_prefs.end();
+	if (id.isEmpty()) {
+		_otaConfirmed = true;
+		return;
+	}
+	if (!reportOta(id, "success", "")) {
+		_otaConfirmFrom = millis();
+		_otaConfirmWait = 60000UL;
+		return;
+	}
+	NX_LOG("OTA: firmware %s berjalan", _fw.c_str());
+	_prefs.begin(PREFS_NS, false);
+	_prefs.remove("ota_id");
+	_prefs.end();
+	_otaConfirmed = true;
 }

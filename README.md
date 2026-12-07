@@ -6,6 +6,7 @@ Hubungkan ESP32 ke [Nextree IoT Cloud](https://console.nextree.id): pairing lewa
 - **Pairing tanpa ngoding kredensial:** device membuka WiFi `Nextree-XXXX`; isi WiFi rumah + kode pairing dari console.
 - **Kontrol realtime:** perintah relay diterima lewat stream (< 1 dtk), status terakhir diterapkan saat boot, lalu dikonfirmasi otomatis ke dashboard.
 - **Riwayat dengan store & forward:** sampel ditahan saat offline (default 120) dan dikirim per interval paket.
+- **Update OTA:** unggah `.bin` di console → device mengunduh, memverifikasi MD5, memasang, restart, lalu melapor.
 - **Reset pabrik:** tahan tombol BOOT 5 detik.
 
 ## Mulai cepat
@@ -61,12 +62,43 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di console
 | `onStateChange(fn)` | `Provisioning`, `ConnectingWiFi`, `Pairing`, `Authenticating`, `Online`, `Offline`, `Suspended` |
 | `setAutoAck(bool)` | Konfirmasi nilai kontrol ke dashboard setelah handler (default `true`) |
 | `setResetButton(pin, ms)` | Tombol reset pabrik (default GPIO0, 5000 ms; `-1` = nonaktif) |
-| `setFirmwareVersion(v)` | Ditampilkan di console |
+| `setFirmwareVersion(v)` | Ditampilkan di console; samakan dengan versi yang diisi saat unggah OTA |
+| `setOta(bool)` | Terima update OTA dari console (default `true`) |
+| `onOtaRequest(fn)` | `fn(const char* version) → bool`; `false` = tunda (ditanya lagi 1 menit kemudian) |
+| `onOtaProgress(fn)` | `fn(size_t written, size_t total)` selama unduhan |
+| `checkOta()` | Paksa cek update sekarang (normalnya otomatis) |
 | `setRootCA(pem)` | Verifikasi sertifikat TLS (lihat Keamanan) |
 | `setApiUrl(url)` | Default `https://api.nextree.id` (atau `#define NEXTREE_API_URL`) |
 | `factoryReset()` | Hapus WiFi & kredensial, restart ke mode pairing |
 
 Interval riwayat mengikuti paket (Free 60 dtk → Ultimate 5 dtk) dan diatur otomatis dari server. `flush()` boleh lebih sering — data live tetap realtime, riwayat dikumpulkan lalu dikirim per interval.
+
+## Update OTA
+
+1. Upload pertama tetap lewat USB (firmware dengan NextreeIoT ≥ 0.2.0).
+2. Naikkan versi di sketch: `iot.setFirmwareVersion("1.1.0");`, lalu compile:
+   - **Arduino IDE:** *Sketch → Export Compiled Binary* → pakai `<sketch>.ino.bin` (bukan `.merged.bin` / `.bootloader.bin`).
+   - **PlatformIO:** `.pio/build/<env>/firmware.bin`.
+3. Di Nextree IoT: **Device → Firmware → Update OTA**, unggah `.bin` + versi, *Kirim ke device*.
+4. Device menerima perintah lewat stream (atau saat login berikutnya), status di console: *Menunggu → Mengunduh → Terpasang → Berhasil*.
+
+```cpp
+iot.onOtaRequest([](const char *version) {
+  return !pumpRunning;               // tunda selama pompa menyala
+});
+iot.onOtaProgress([](size_t done, size_t total) {
+  Serial.printf("OTA %u%%
+", (unsigned)(done * 100 / total));
+});
+```
+
+Catatan:
+
+- Skema partisi harus punya 2 slot app (default Arduino/PlatformIO sudah). *Huge APP (no OTA)* akan gagal dengan pesan di console.
+- File diverifikasi MD5 sebelum dipasang; header `.bin` dicek server (harus image aplikasi untuk chip yang sama dengan device).
+- Unduhan terputus dicoba ulang (maks. 5 kali, termasuk bila device restart di tengah unduhan) lalu dilaporkan gagal.
+- Firmware baru **harus memakai NextreeIoT** agar bisa melapor "berhasil" dan menerima update berikutnya. Bila firmware baru tidak pernah online, status tetap *Terpasang* — perbaiki lewat USB.
+- Selama update (`Updating`), `loop()` tertahan ±10–60 detik; pastikan aktuator aman (gunakan `onOtaRequest` / `onStateChange`).
 
 ## Perilaku
 

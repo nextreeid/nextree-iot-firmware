@@ -4,6 +4,7 @@
  * - Pairing lewat portal WiFi (SoftAP "Nextree-XXXX") atau kredensial manual.
  * - Data live ke Firebase RTDB, perintah kontrol (relay) lewat streaming SSE.
  * - Riwayat dikirim berkala ke /api/device/ingest (store & forward saat offline).
+ * - Update firmware OTA dari console (unduh, verifikasi MD5, flash, restart, lapor status).
  *
  * Dependensi: ArduinoJson v7. Core: Arduino-ESP32 2.x / 3.x / 4.x.
  */
@@ -21,7 +22,7 @@
 #define NEXTREE_API_URL "https://api.nextree.id"
 #endif
 
-#define NEXTREE_IOT_VERSION "0.1.0"
+#define NEXTREE_IOT_VERSION "0.2.0"
 
 /** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
 #ifndef NEXTREE_MAX_PENDING_SAMPLES
@@ -36,13 +37,17 @@ enum class NextreeState : uint8_t {
 	Authenticating,
 	Online,
 	Offline,        // WiFi/Cloud terputus — data ditahan, mencoba ulang
-	Suspended       // device dinonaktifkan / langganan tidak aktif — mencoba ulang berkala
+	Suspended,      // device dinonaktifkan / langganan tidak aktif — mencoba ulang berkala
+	Updating        // mengunduh & memasang firmware OTA (berakhir dengan restart bila berhasil)
 };
 
 const char *nextreeStateName(NextreeState s);
 
 using NextreeControlHandler = std::function<void(JsonVariantConst value)>;
 using NextreeStateHandler = std::function<void(NextreeState state)>;
+/** Kembalikan `false` untuk menunda update (mis. pompa sedang menyala) — ditanya lagi 1 menit kemudian. */
+using NextreeOtaRequestHandler = std::function<bool(const char *version)>;
+using NextreeOtaProgressHandler = std::function<void(size_t written, size_t total)>;
 
 /** Timer sederhana non-blocking: `if (timer.ready()) { ... }`. */
 class NextreeTimer {
@@ -88,8 +93,15 @@ public:
 	/** Tulis balik nilai kontrol ke `state` setelah handler dijalankan (default true). */
 	void setAutoAck(bool enabled);
 
+	/** Terima update firmware OTA dari console (default true). */
+	void setOta(bool enabled);
+
 	void onControl(const char *key, NextreeControlHandler handler);
 	void onStateChange(NextreeStateHandler handler);
+	/** Dipanggil sebelum update OTA dimulai; kembalikan `false` untuk menunda. */
+	void onOtaRequest(NextreeOtaRequestHandler handler);
+	/** Progres unduhan OTA (dipanggil tiap ±1%). */
+	void onOtaProgress(NextreeOtaProgressHandler handler);
 
 	// ------------------------------------------------------------------- siklus hidup
 	/** Hubungkan WiFi, pairing/autentikasi, mulai streaming. Membuka portal bila perlu (blocking). */
@@ -115,6 +127,11 @@ public:
 	const String &deviceId() const { return _deviceId; }
 	uint32_t ingestIntervalSec() const { return _ingestIntervalSec; }
 	size_t pendingSamples() const { return _samples.size(); }
+	/** Versi firmware OTA yang menunggu dipasang ("" bila tidak ada). */
+	const String &pendingOtaVersion() const { return _ota.version; }
+
+	/** Tanyakan ke server apakah ada update OTA (otomatis saat login & saat dikirim dari console). */
+	void checkOta() { _otaCheck = true; }
 
 	/** Hapus WiFi & kredensial dari NVS lalu restart (kembali ke mode pairing). */
 	void factoryReset();
@@ -123,6 +140,10 @@ private:
 	struct ControlHandler {
 		String key;
 		NextreeControlHandler fn;
+	};
+	struct OtaOffer {
+		String id, version, md5, url;
+		size_t size = 0;
 	};
 
 	// konfigurasi
@@ -139,6 +160,9 @@ private:
 	bool _autoAck = true;
 	std::vector<ControlHandler> _handlers;
 	NextreeStateHandler _stateHandler;
+	bool _otaEnabled = true;
+	NextreeOtaRequestHandler _otaRequestHandler;
+	NextreeOtaProgressHandler _otaProgressHandler;
 
 	// sesi cloud
 	NextreeState _state = NextreeState::Idle;
@@ -170,6 +194,13 @@ private:
 	uint32_t _streamLastData = 0;
 	JsonDocument _controlCache;
 
+	// OTA
+	OtaOffer _ota;
+	bool _otaCheck = false;
+	bool _otaConfirmed = false;   // laporan "success" setelah restart OTA sudah terkirim
+	uint32_t _otaRetryFrom = 0, _otaRetryWait = 0;      // jeda sebelum mencoba update lagi
+	uint32_t _otaConfirmFrom = 0, _otaConfirmWait = 0;  // jeda sebelum mengulang laporan "success"
+
 	Preferences _prefs;
 
 	void setState(NextreeState s);
@@ -200,4 +231,12 @@ private:
 	void sendIngest();
 	uint64_t epochMs() const;
 	void checkResetButton();
+	String deviceAuth() const;
+
+	void parseOtaOffer(JsonVariantConst offer);
+	bool fetchOtaOffer();
+	void runOta();
+	bool downloadAndFlash(const OtaOffer &offer, String &error, bool &permanent);
+	bool reportOta(const String &firmwareId, const char *status, const String &message);
+	void confirmOtaBoot();
 };
