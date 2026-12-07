@@ -1,12 +1,13 @@
 /*
  * NextreeIoT — library ESP32 untuk Nextree IoT Cloud (https://iot.nextree.id)
  *
- * - Pairing lewat portal WiFi (SoftAP "Nextree-XXXX") atau kredensial manual.
+ * - Setup WiFi & pairing lewat aplikasi Nextree IoT (Bluetooth LE), portal WiFi (SoftAP "Nextree-XXXX"),
+ *   atau kredensial manual.
  * - Data live ke Firebase RTDB, perintah kontrol (relay) lewat streaming SSE.
  * - Riwayat dikirim berkala ke /api/device/ingest (store & forward saat offline).
  * - Update firmware OTA dari Nextree IoT (unduh, verifikasi MD5, flash, restart, lapor status).
  *
- * Dependensi: ArduinoJson v7. Core: Arduino-ESP32 2.x / 3.x / 4.x.
+ * Dependensi: ArduinoJson v7, NimBLE-Arduino 2.x (setup Bluetooth). Core: Arduino-ESP32 2.x / 3.x / 4.x.
  */
 #pragma once
 
@@ -17,12 +18,13 @@
 #include <Preferences.h>
 #include <functional>
 #include <vector>
+#include "NextreeBle.h"
 
 #ifndef NEXTREE_API_URL
 #define NEXTREE_API_URL "https://api.nextree.id"
 #endif
 
-#define NEXTREE_IOT_VERSION "0.2.1"
+#define NEXTREE_IOT_VERSION "0.3.0"
 
 /** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
 #ifndef NEXTREE_MAX_PENDING_SAMPLES
@@ -95,6 +97,14 @@ public:
 
 	/** Terima update firmware OTA dari Nextree IoT (default true). */
 	void setOta(bool enabled);
+	/**
+	 * Setup WiFi & kode pairing lewat aplikasi mobile Nextree IoT (Bluetooth LE, default true).
+	 * Device yang sudah dipasangkan hanya bisa diubah pemiliknya (bukti dari server). Tidak tersedia di
+	 * ESP32-S2. Matikan untuk menghemat ±40 KB RAM.
+	 */
+	void setBle(bool enabled);
+	/** Bluetooth setup aktif (advertising / terhubung ke aplikasi). */
+	bool bleActive() const { return _ble.active(); }
 
 	void onControl(const char *key, NextreeControlHandler handler);
 	void onStateChange(NextreeStateHandler handler);
@@ -104,7 +114,11 @@ public:
 	void onOtaProgress(NextreeOtaProgressHandler handler);
 
 	// ------------------------------------------------------------------- siklus hidup
-	/** Hubungkan WiFi, pairing/autentikasi, mulai streaming. Membuka portal bila perlu (blocking). */
+	/**
+	 * Hubungkan WiFi, pairing/autentikasi, mulai streaming. Belum ada WiFi / kode pairing → portal WiFi +
+	 * Bluetooth (blocking sampai disimpan). WiFi tersimpan tapi gagal terhubung → kembali `false`, `loop()`
+	 * terus mencoba (portal dibuka bila tetap gagal beberapa menit sejak menyala).
+	 */
 	bool begin();
 	/** Panggil sesering mungkin di `loop()` — hindari `delay()` panjang. */
 	void loop();
@@ -161,6 +175,7 @@ private:
 	std::vector<ControlHandler> _handlers;
 	NextreeStateHandler _stateHandler;
 	bool _otaEnabled = true;
+	bool _bleEnabled = true;
 	NextreeOtaRequestHandler _otaRequestHandler;
 	NextreeOtaProgressHandler _otaProgressHandler;
 
@@ -203,11 +218,29 @@ private:
 
 	Preferences _prefs;
 
+	// ketahanan koneksi
+	uint32_t _wifiDownSince = 0;  // millis (0 = terhubung)
+	bool _wifiEverConnected = false;
+	bool _timeConfigured = false;
+	uint8_t _authRejects = 0;     // 401 berturut-turut sebelum kredensial dihapus
+
+	// setup Bluetooth
+	NextreeBleLink _ble;
+	uint32_t _bleGen = 0;
+	String _bleNonce;
+	bool _bleAuthed = false;
+	uint8_t _bleAuthFails = 0;
+	bool _bleBusy = false;
+
 	void setState(NextreeState s);
 	void loadPrefs();
 	bool connectWiFi(uint32_t timeoutMs);
-	void runPortal(const String &message);
+	bool tryWiFi(const String &ssid, const String &pass, uint32_t timeoutMs, String &error);
+	void onWiFiUp();
+	String setupName();
+	void runPortal(const String &message, uint32_t timeoutMs);
 	bool pair(const String &code);
+	int pairRequest(const String &code, String &error);
 	bool authenticate();
 	bool signInWithCustomToken(const String &customToken);
 	bool refreshIdToken();
@@ -239,4 +272,14 @@ private:
 	bool downloadAndFlash(const OtaOffer &offer, String &error, bool &permanent);
 	bool reportOta(const String &firmwareId, const char *status, const String &message);
 	void confirmOtaBoot();
+
+	void bleStart();
+	void bleService();
+	void bleHandle(const String &line);
+	void bleSend(JsonDocument &doc);
+	void bleError(const char *op, const char *code, const String &message);
+	void bleHello();
+	void bleAuth(const String &proof);
+	void bleScan();
+	void bleSave(JsonObjectConst cmd);
 };

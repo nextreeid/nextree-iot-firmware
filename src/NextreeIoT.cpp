@@ -5,6 +5,9 @@
 #include <DNSServer.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_random.h>
+#include <esp_mac.h>
+#include <mbedtls/md.h>
 #include <sys/time.h>
 
 #define NX_LOG(fmt, ...) Serial.printf("[Nextree] " fmt "\n", ##__VA_ARGS__)
@@ -13,6 +16,12 @@ static const char *PREFS_NS = "nextree";
 static const uint32_t CONFIG_REFRESH_MS = 6UL * 3600UL * 1000UL;  // ambil ulang konfigurasi tiap 6 jam
 static const uint32_t STREAM_IDLE_MS = 90UL * 1000UL;              // RTDB kirim keep-alive ±30 dtk
 static const uint32_t PORTAL_TIMEOUT_MS = 15UL * 60UL * 1000UL;
+// WiFi tersimpan tapi belum pernah terhubung sejak menyala (router mati / pindah) → portal setelah jeda
+// ini, lalu restart & coba lagi setelah PORTAL_RETRY_MS. Bluetooth tersedia sepanjang waktu.
+static const uint32_t PORTAL_FALLBACK_MS = 3UL * 60UL * 1000UL;
+static const uint32_t PORTAL_RETRY_MS = 5UL * 60UL * 1000UL;
+// Secret ditolak (401) sebanyak ini berturut-turut baru dihapus (hindari reset karena gangguan sesaat).
+static const uint8_t AUTH_REJECT_LIMIT = 3;
 static const size_t MAX_LINE = 4096;
 static const uint8_t OTA_MAX_TRIES = 5;                            // termasuk percobaan yang terputus restart
 static const uint32_t OTA_DEFER_MS = 60UL * 1000UL;                // onOtaRequest() menolak → tanya lagi
@@ -62,6 +71,7 @@ void NextreeIoT::setResetButton(int pin, uint32_t holdMs) {
 void NextreeIoT::setPortalName(const char *prefix) { _portalPrefix = prefix; }
 void NextreeIoT::setAutoAck(bool enabled) { _autoAck = enabled; }
 void NextreeIoT::setOta(bool enabled) { _otaEnabled = enabled; }
+void NextreeIoT::setBle(bool enabled) { _bleEnabled = enabled; }
 void NextreeIoT::onOtaRequest(NextreeOtaRequestHandler handler) { _otaRequestHandler = handler; }
 void NextreeIoT::onOtaProgress(NextreeOtaProgressHandler handler) { _otaProgressHandler = handler; }
 
@@ -103,15 +113,19 @@ bool NextreeIoT::begin() {
 	String lastError = _prefs.getString("err", "");
 	_prefs.end();
 
-	// Belum punya WiFi atau belum punya kredensial & kode pairing → portal (restart setelah disimpan).
-	if (_wifiSsid.isEmpty() || (_deviceSecret.isEmpty() && code.isEmpty())) runPortal(lastError);
+	bleStart();
+
+	// Belum punya WiFi atau belum punya kredensial & kode pairing → portal + Bluetooth (restart setelah disimpan).
+	if (_wifiSsid.isEmpty() || (_deviceSecret.isEmpty() && code.isEmpty())) runPortal(lastError, PORTAL_TIMEOUT_MS);
 
 	if (!connectWiFi(20000)) {
-		if (!_wifiFixed) runPortal("Gagal terhubung ke WiFi \"" + _wifiSsid + "\". Periksa nama & password.");
+		// Jangan langsung membuka portal: router bisa saja belum siap (mis. listrik baru menyala). loop()
+		// terus mencoba; WiFi tersimpan tidak dihapus. Portal baru dibuka bila tetap gagal beberapa menit.
+		NX_LOG("WiFi \"%s\" belum terhubung — mencoba terus di loop()", _wifiSsid.c_str());
+		_wifiDownSince = millis() | 1;
 		setState(NextreeState::Offline);
 		return false;
 	}
-	configTime(0, 0, "pool.ntp.org", "time.google.com");
 
 	if (_deviceSecret.isEmpty() && !pair(code)) {
 		setState(NextreeState::Offline);
@@ -128,22 +142,48 @@ void NextreeIoT::loop() {
 	checkResetButton();
 	uint32_t now = millis();
 
+	bleService();
+
 	if (WiFi.status() != WL_CONNECTED) {
 		if (_state == NextreeState::Online) {
 			closeStream();
 			setState(NextreeState::Offline);
 		}
+		if (!_wifiDownSince) _wifiDownSince = now | 1;
 		if (now - _lastRetry > _retryDelay) {
 			_lastRetry = now;
 			NX_LOG("WiFi terputus, menghubungkan ulang...");
-			WiFi.reconnect();
+			if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
+			if (WiFi.SSID() == _wifiSsid) WiFi.reconnect();
+			else WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+		}
+		// Belum pernah terhubung sejak menyala → buka portal (mungkin WiFi berganti). Tidak saat aplikasi
+		// sedang terhubung lewat Bluetooth. Portal restart sendiri lalu mencoba WiFi tersimpan lagi.
+		if (!_wifiFixed && !_wifiEverConnected && !_ble.connected() && now - _wifiDownSince > PORTAL_FALLBACK_MS) {
+			runPortal("Gagal terhubung ke WiFi \"" + _wifiSsid + "\". Periksa nama & password, atau biarkan — device mencoba lagi otomatis.",
+			          PORTAL_RETRY_MS);
 		}
 		return;
+	}
+	if (_wifiDownSince) {
+		_wifiDownSince = 0;
+		onWiFiUp();
 	}
 
 	if (_state == NextreeState::Offline || _state == NextreeState::Suspended) {
 		if (now - _lastRetry < _retryDelay) return;
 		_lastRetry = now;
+		if (_deviceSecret.isEmpty()) {
+			// Pairing tertunda (WiFi belum siap saat menyala / server tak terjangkau).
+			_prefs.begin(PREFS_NS, true);
+			String code = _prefs.getString("code", "");
+			_prefs.end();
+			if (code.isEmpty()) runPortal("Masukkan kode pairing dari Nextree IoT.", PORTAL_TIMEOUT_MS);
+			if (!pair(code)) {
+				_retryDelay = min<uint32_t>(_retryDelay * 2, 300000);
+				return;
+			}
+		}
 		if (authenticate()) {
 			_retryDelay = 5000;
 			openStream();
@@ -195,11 +235,94 @@ bool NextreeIoT::connectWiFi(uint32_t timeoutMs) {
 	uint32_t start = millis();
 	while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
 		checkResetButton();
-		delay(200);
+		bleService();
+		delay(50);
 	}
 	if (WiFi.status() != WL_CONNECTED) return false;
-	NX_LOG("WiFi terhubung, IP %s, RSSI %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+	onWiFiUp();
 	return true;
+}
+
+void NextreeIoT::onWiFiUp() {
+	_wifiEverConnected = true;
+	NX_LOG("WiFi terhubung, IP %s, RSSI %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+	if (!_timeConfigured) {
+		configTime(0, 0, "pool.ntp.org", "time.google.com");
+		_timeConfigured = true;
+	}
+}
+
+namespace {
+/** Alasan putus WiFi terakhir (event STA_DISCONNECTED) untuk pesan error yang jelas di aplikasi. */
+volatile uint8_t lastDisconnectReason = 0;
+volatile uint8_t disconnectCount = 0;
+bool reasonHooked = false;
+
+bool isAuthReason(uint8_t r) {
+	// AUTH_EXPIRE, 4WAY_HANDSHAKE_TIMEOUT, AUTH_FAIL, ASSOC_FAIL, HANDSHAKE_TIMEOUT
+	return r == 2 || r == 15 || r == 202 || r == 203 || r == 204;
+}
+bool isNoApReason(uint8_t r) { return r == 201 || r == 210 || r == 211 || r == 212; }
+}  // namespace
+
+/** Uji WiFi baru tanpa menyimpan. Mengisi `error` dengan alasan yang bisa dipahami pengguna. */
+bool NextreeIoT::tryWiFi(const String &ssid, const String &pass, uint32_t timeoutMs, String &error) {
+	if (!reasonHooked) {
+		WiFi.onEvent(
+		    [](WiFiEvent_t, WiFiEventInfo_t info) {
+			    lastDisconnectReason = info.wifi_sta_disconnected.reason;
+			    disconnectCount = disconnectCount + 1;
+		    },
+		    ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+		reasonHooked = true;
+	}
+	wifi_mode_t mode = WiFi.getMode();
+	if (mode == WIFI_OFF) WiFi.mode(WIFI_STA);
+	else if (mode == WIFI_AP) WiFi.mode(WIFI_AP_STA);
+	WiFi.disconnect(false);
+	delay(200);
+	lastDisconnectReason = 0;
+	disconnectCount = 0;
+	WiFi.begin(ssid.c_str(), pass.c_str());
+	NX_LOG("uji WiFi \"%s\"...", ssid.c_str());
+
+	uint8_t authFails = 0, noAp = 0, seen = 0;
+	uint32_t start = millis();
+	while (millis() - start < timeoutMs) {
+		if (WiFi.status() == WL_CONNECTED) {
+			onWiFiUp();
+			return true;
+		}
+		if (disconnectCount != seen) {
+			seen = disconnectCount;
+			if (isAuthReason(lastDisconnectReason)) authFails++;
+			else if (isNoApReason(lastDisconnectReason)) noAp++;
+			if (authFails >= 2) {
+				error = "Password WiFi \"" + ssid + "\" salah.";
+				break;
+			}
+			if (noAp >= 3) {
+				error = "WiFi \"" + ssid + "\" tidak ditemukan. Pastikan nama benar, jaringan 2.4 GHz, dan device dekat router.";
+				break;
+			}
+		}
+		checkResetButton();
+		delay(100);
+	}
+	if (error.isEmpty())
+		error = "Gagal terhubung ke WiFi \"" + ssid + "\" (waktu habis). Periksa password & jarak ke router.";
+	NX_LOG("uji WiFi gagal: %s", error.c_str());
+	WiFi.disconnect(false);
+	return false;
+}
+
+/** Nama SoftAP & Bluetooth: "<prefix>-XXXX" (2 byte terakhir MAC WiFi). */
+String NextreeIoT::setupName() {
+	uint8_t mac[6];
+	esp_read_mac(mac, ESP_MAC_WIFI_STA);  // dari eFuse — valid sebelum WiFi aktif
+	char name[40];
+	snprintf(name, sizeof(name), "%s-%02X%02X", _portalPrefix.c_str(), mac[4], mac[5]);
+	return name;
 }
 
 static String htmlEscape(const String &s) {
@@ -218,17 +341,15 @@ static String htmlEscape(const String &s) {
 	return out;
 }
 
-/** Portal WiFi + kode pairing. Tidak kembali: restart setelah disimpan / timeout. */
-void NextreeIoT::runPortal(const String &message) {
+/** Portal WiFi + kode pairing (Bluetooth tetap aktif). Tidak kembali: restart setelah disimpan / timeout. */
+void NextreeIoT::runPortal(const String &message, uint32_t timeoutMs) {
 	setState(NextreeState::Provisioning);
+	closeStream();
 	WiFi.disconnect(true);
 	WiFi.mode(WIFI_AP_STA);
 	delay(100);
 
-	uint8_t mac[6];
-	WiFi.macAddress(mac);
-	char apName[40];
-	snprintf(apName, sizeof(apName), "%s-%02X%02X", _portalPrefix.c_str(), mac[4], mac[5]);
+	String apName = setupName();
 
 	std::vector<String> networks;
 	int found = WiFi.scanNetworks();
@@ -240,9 +361,10 @@ void NextreeIoT::runPortal(const String &message) {
 	}
 	WiFi.scanDelete();
 
-	WiFi.softAP(apName);
+	WiFi.softAP(apName.c_str());
 	IPAddress ip = WiFi.softAPIP();
-	NX_LOG("portal aktif: sambungkan ke WiFi \"%s\" lalu buka http://%s", apName, ip.toString().c_str());
+	NX_LOG("portal aktif: sambungkan ke WiFi \"%s\" lalu buka http://%s (atau pakai aplikasi Nextree IoT lewat Bluetooth)",
+	       apName.c_str(), ip.toString().c_str());
 
 	DNSServer dns;
 	dns.start(53, "*", ip);
@@ -312,7 +434,9 @@ void NextreeIoT::runPortal(const String &message) {
 		dns.processNextRequest();
 		server.handleClient();
 		checkResetButton();
-		if (millis() - started > PORTAL_TIMEOUT_MS) {
+		bleService();
+		if (_ble.connected()) started = millis();  // jangan restart saat aplikasi sedang mengatur device
+		if (millis() - started > timeoutMs) {
 			NX_LOG("portal timeout, restart");
 			ESP.restart();
 		}
@@ -345,7 +469,8 @@ int NextreeIoT::request(const String &url, const char *method, const String &bod
 
 // ============================================================== pairing & autentikasi
 
-bool NextreeIoT::pair(const String &code) {
+/** Tukar kode pairing → deviceId + secret (disimpan di NVS). Mengembalikan status HTTP. */
+int NextreeIoT::pairRequest(const String &code, String &error) {
 	setState(NextreeState::Pairing);
 	JsonDocument req;
 	req["code"] = code;
@@ -366,19 +491,32 @@ bool NextreeIoT::pair(const String &code) {
 		_prefs.remove("code");
 		_prefs.remove("err");
 		_prefs.end();
+		_authRejects = 0;
 		NX_LOG("pairing berhasil: %s (%s)", doc["data"]["name"] | "", _deviceId.c_str());
-		return true;
+		return status;
 	}
 	NX_LOG("pairing gagal (HTTP %d): %s", status, resp.c_str());
+	error = status == 401   ? "Kode pairing salah atau kedaluwarsa. Buat kode baru di Nextree IoT."
+	        : status == 403 ? "Device dinonaktifkan pemiliknya."
+	        : status > 0    ? "Server Nextree menolak (HTTP " + String(status) + "). Coba lagi."
+	                        : "Server Nextree tidak terjangkau. Periksa koneksi internet WiFi.";
+	return status;
+}
+
+bool NextreeIoT::pair(const String &code) {
+	String error;
+	int status = pairRequest(code, error);
+	if (status == 200) return true;
 	if (status == 401 || status == 403) {
+		// Kode tidak bisa dipakai lagi → kembali ke portal/Bluetooth dengan pesan.
 		_prefs.begin(PREFS_NS, false);
 		_prefs.remove("code");
-		_prefs.putString("err", status == 401 ? "Kode pairing salah atau kedaluwarsa. Buat kode baru di Nextree IoT." : "Device dinonaktifkan pemiliknya.");
+		_prefs.putString("err", error);
 		_prefs.end();
 		delay(500);
 		ESP.restart();
 	}
-	return false;  // jaringan / server — coba lagi nanti
+	return false;  // jaringan / server — coba lagi nanti (kode tetap disimpan)
 }
 
 bool NextreeIoT::authenticate() {
@@ -396,6 +534,7 @@ bool NextreeIoT::authenticate() {
 		handleAuthFailure(status, resp);
 		return false;
 	}
+	_authRejects = 0;
 
 	JsonDocument doc;
 	if (deserializeJson(doc, resp)) {
@@ -434,8 +573,8 @@ bool NextreeIoT::authenticate() {
 
 void NextreeIoT::handleAuthFailure(int status, const String &body) {
 	NX_LOG("autentikasi gagal (HTTP %d): %s", status, body.c_str());
-	if (status == 401 && !_credsFixed) {
-		// Secret ditolak (dirotasi / device dihapus) → kembali ke mode pairing.
+	if (status == 401 && !_credsFixed && ++_authRejects >= AUTH_REJECT_LIMIT) {
+		// Secret ditolak berulang (dirotasi / device dihapus) → kembali ke mode pairing.
 		_prefs.begin(PREFS_NS, false);
 		_prefs.remove("id");
 		_prefs.remove("secret");
@@ -1019,4 +1158,283 @@ void NextreeIoT::confirmOtaBoot() {
 	_prefs.remove("ota_id");
 	_prefs.end();
 	_otaConfirmed = true;
+}
+
+// ================================================================ setup Bluetooth
+//
+// Protokol: satu objek JSON per baris (lihat README "Setup lewat Bluetooth").
+//   app → {"op":"hello"}                               ← info device + nonce sesi
+//   app → {"op":"auth","proof":"<hex>"}                ← wajib bila device sudah dipasangkan
+//   app → {"op":"scan"}                                ← daftar WiFi di sekitar
+//   app → {"op":"save","ssid":"..","pass":"..","code":"XXXX-XXXX"}
+//         ← {"op":"save","stage":"wifi"|"pairing"} … {"op":"save","ok":true,"stage":"done"} lalu restart
+//         ← {"op":"save","ok":false,"stage":"wifi"|"pairing","error":".."} (WiFi lama tetap dipakai)
+
+namespace {
+String toHex(const uint8_t *data, size_t len) {
+	static const char *digits = "0123456789abcdef";
+	String out;
+	out.reserve(len * 2);
+	for (size_t i = 0; i < len; i++) {
+		out += digits[data[i] >> 4];
+		out += digits[data[i] & 15];
+	}
+	return out;
+}
+
+String sha256Hex(const String &value) {
+	uint8_t out[32];
+	mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const unsigned char *)value.c_str(), value.length(), out);
+	return toHex(out, sizeof(out));
+}
+
+String hmacSha256Hex(const String &key, const String &message) {
+	uint8_t out[32];
+	mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const unsigned char *)key.c_str(), key.length(),
+	                (const unsigned char *)message.c_str(), message.length(), out);
+	return toHex(out, sizeof(out));
+}
+
+bool safeEquals(const String &a, const String &b) {
+	if (a.length() != b.length()) return false;
+	uint8_t diff = 0;
+	for (size_t i = 0; i < a.length(); i++) diff |= (uint8_t)a[i] ^ (uint8_t)b[i];
+	return diff == 0;
+}
+
+String randomHex(size_t bytes) {
+	uint8_t buf[32];
+	if (bytes > sizeof(buf)) bytes = sizeof(buf);
+	esp_fill_random(buf, bytes);
+	return toHex(buf, bytes);
+}
+}  // namespace
+
+void NextreeIoT::bleStart() {
+	if (!_bleEnabled || !NEXTREE_HAS_BLE || _ble.active()) return;
+	uint8_t mac[6];
+	esp_read_mac(mac, ESP_MAC_WIFI_STA);
+	if (_ble.begin(setupName(), mac, !_deviceSecret.isEmpty()))
+		NX_LOG("Bluetooth aktif: \"%s\" — atur WiFi & pairing dari aplikasi Nextree IoT", setupName().c_str());
+}
+
+void NextreeIoT::bleService() {
+	if (!_ble.active() || _bleBusy) return;
+	uint32_t gen = _ble.generation();
+	if (gen != _bleGen) {
+		// Koneksi baru / terputus → sesi baru.
+		_bleGen = gen;
+		_bleAuthed = false;
+		_bleAuthFails = 0;
+		_bleNonce = randomHex(16);
+	}
+	String line;
+	while (_ble.readLine(line)) {
+		_bleBusy = true;
+		bleHandle(line);
+		_bleBusy = false;
+	}
+}
+
+void NextreeIoT::bleSend(JsonDocument &doc) {
+	String line;
+	serializeJson(doc, line);
+	_ble.sendLine(line);
+}
+
+void NextreeIoT::bleError(const char *op, const char *code, const String &message) {
+	JsonDocument doc;
+	doc["op"] = op;
+	doc["ok"] = false;
+	doc["code"] = code;
+	doc["error"] = message;
+	bleSend(doc);
+}
+
+void NextreeIoT::bleHandle(const String &line) {
+	JsonDocument cmd;
+	if (deserializeJson(cmd, line) || !cmd["op"].is<const char *>()) {
+		bleError("error", "invalid", "Perintah tidak valid");
+		return;
+	}
+	String op = cmd["op"].as<String>();
+	if (op == "hello") return bleHello();
+	if (op == "auth") return bleAuth(cmd["proof"] | "");
+	// Device yang sudah dipasangkan hanya bisa diubah pemiliknya.
+	if (!_deviceSecret.isEmpty() && !_bleAuthed) {
+		bleError(op.c_str(), "auth", "Device ini sudah terpasang — masuk sebagai pemiliknya di aplikasi Nextree IoT.");
+		return;
+	}
+	if (op == "scan") return bleScan();
+	if (op == "save") return bleSave(cmd.as<JsonObjectConst>());
+	bleError(op.c_str(), "unknown", "Perintah tidak dikenal");
+}
+
+void NextreeIoT::bleHello() {
+	_prefs.begin(PREFS_NS, true);
+	String lastError = _prefs.getString("err", "");
+	bool hasCode = _prefs.getString("code", "").length() > 0;
+	_prefs.end();
+
+	JsonDocument doc;
+	doc["op"] = "hello";
+	doc["v"] = 1;
+	doc["name"] = setupName();
+	uint8_t mac[6];
+	esp_read_mac(mac, ESP_MAC_WIFI_STA);
+	char macStr[18];
+	snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	doc["mac"] = macStr;
+	doc["chip"] = ESP.getChipModel();
+	doc["fw"] = _fw;
+	doc["lib"] = NEXTREE_IOT_VERSION;
+	doc["paired"] = !_deviceSecret.isEmpty();
+	if (!_deviceSecret.isEmpty()) doc["deviceId"] = _deviceId;
+	doc["auth"] = !_deviceSecret.isEmpty() && !_bleAuthed;  // perlu bukti pemilik
+	doc["nonce"] = _bleNonce;
+	doc["ssid"] = _wifiSsid;
+	doc["wifi"] = WiFi.status() == WL_CONNECTED;
+	if (WiFi.status() == WL_CONNECTED) doc["rssi"] = WiFi.RSSI();
+	doc["state"] = nextreeStateName(_state);
+	doc["pendingCode"] = hasCode;
+	if (lastError.length()) doc["err"] = lastError;
+	doc["wifiFixed"] = _wifiFixed;
+	doc["credsFixed"] = _credsFixed;
+	bleSend(doc);
+}
+
+void NextreeIoT::bleAuth(const String &proof) {
+	if (_deviceSecret.isEmpty() || _bleAuthed) {
+		JsonDocument doc;
+		doc["op"] = "auth";
+		doc["ok"] = true;
+		bleSend(doc);
+		return;
+	}
+	if (_bleAuthFails >= 5) {
+		bleError("auth", "locked", "Terlalu banyak percobaan. Putuskan lalu sambungkan ulang Bluetooth.");
+		return;
+	}
+	String expected = hmacSha256Hex(sha256Hex(_deviceSecret), "nextree-ble:" + _deviceId + ":" + _bleNonce);
+	String given = proof;
+	given.toLowerCase();
+	if (!safeEquals(expected, given)) {
+		_bleAuthFails++;
+		bleError("auth", "auth", "Bukti pemilik tidak cocok. Pastikan device ini milik akun Anda.");
+		return;
+	}
+	_bleAuthed = true;
+	NX_LOG("Bluetooth: pemilik terverifikasi");
+	JsonDocument doc;
+	doc["op"] = "auth";
+	doc["ok"] = true;
+	bleSend(doc);
+}
+
+void NextreeIoT::bleScan() {
+	wifi_mode_t mode = WiFi.getMode();
+	if (mode == WIFI_OFF) WiFi.mode(WIFI_STA);
+	else if (mode == WIFI_AP) WiFi.mode(WIFI_AP_STA);
+	int found = WiFi.scanNetworks();
+	JsonDocument doc;
+	doc["op"] = "scan";
+	doc["ok"] = found >= 0;
+	JsonArray list = doc["networks"].to<JsonArray>();
+	std::vector<String> seen;
+	for (int i = 0; i < found && list.size() < 20; i++) {
+		String ssid = WiFi.SSID(i);
+		if (ssid.isEmpty()) continue;
+		bool dup = false;
+		for (auto &s : seen) dup = dup || s == ssid;
+		if (dup) continue;
+		seen.push_back(ssid);
+		JsonObject n = list.add<JsonObject>();
+		n["ssid"] = ssid;
+		n["rssi"] = WiFi.RSSI(i);
+		n["secure"] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+	}
+	WiFi.scanDelete();
+	bleSend(doc);
+}
+
+void NextreeIoT::bleSave(JsonObjectConst cmd) {
+	auto fail = [&](const char *stage, const String &message) {
+		JsonDocument doc;
+		doc["op"] = "save";
+		doc["ok"] = false;
+		doc["stage"] = stage;
+		doc["error"] = message;
+		bleSend(doc);
+	};
+	auto progress = [&](const char *stage) {
+		JsonDocument doc;
+		doc["op"] = "save";
+		doc["stage"] = stage;
+		bleSend(doc);
+	};
+
+	String ssid = cmd["ssid"] | "";
+	const bool changeWifi = ssid.length() > 0;
+	const bool hasPass = cmd["pass"].is<const char *>();
+	String pass = hasPass ? cmd["pass"].as<String>() : String();
+	String code = cmd["code"] | "";
+	code.toUpperCase();
+	code.replace("-", "");
+	code.replace(" ", "");
+
+	if (changeWifi && _wifiFixed) return fail("input", "WiFi diatur di sketch (setWiFi) — tidak bisa diubah lewat Bluetooth.");
+	if (code.length() && _credsFixed)
+		return fail("input", "Kredensial diatur di sketch (setCredentials) — kode pairing tidak dipakai.");
+	if (code.length() && code.length() != 8) return fail("input", "Kode pairing harus 8 karakter (XXXX-XXXX).");
+	if (!changeWifi && code.isEmpty()) return fail("input", "Tidak ada yang diubah.");
+	if (_deviceSecret.isEmpty() && code.isEmpty() && !_credsFixed)
+		return fail("input", "Device belum dipasangkan — sertakan kode pairing.");
+	if (ssid.length() > 32 || pass.length() > 64) return fail("input", "Nama atau password WiFi terlalu panjang.");
+
+	if (!changeWifi) {
+		ssid = _wifiSsid;
+		pass = _wifiPass;
+	} else if (!hasPass) {
+		if (ssid != _wifiSsid) return fail("input", "Masukkan password WiFi \"" + ssid + "\".");
+		pass = _wifiPass;  // jaringan sama → pakai password tersimpan
+	}
+	if (ssid.isEmpty()) return fail("input", "Atur WiFi terlebih dahulu.");
+
+	// 1. Uji WiFi — disimpan hanya bila berhasil, sehingga device tidak kehilangan WiFi yang masih benar.
+	const bool sameNetwork = WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid && pass == _wifiPass;
+	if (!sameNetwork) {
+		progress("wifi");
+		closeStream();
+		String error;
+		if (!tryWiFi(ssid, pass, 25000, error)) {
+			if (_wifiSsid.length()) WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());  // kembali ke WiFi lama
+			return fail("wifi", error);
+		}
+	}
+	if (!_wifiFixed) {
+		_prefs.begin(PREFS_NS, false);
+		_prefs.putString("ssid", ssid);
+		_prefs.putString("pass", pass);
+		_prefs.remove("err");
+		_prefs.end();
+		_wifiSsid = ssid;
+		_wifiPass = pass;
+	}
+
+	// 2. Pairing langsung (kode baru dari aplikasi) — hasilnya dilaporkan, bukan ditebak setelah restart.
+	if (code.length()) {
+		progress("pairing");
+		String error;
+		if (pairRequest(code, error) != 200) return fail("pairing", error + " WiFi sudah tersimpan.");
+	}
+
+	JsonDocument doc;
+	doc["op"] = "save";
+	doc["ok"] = true;
+	doc["stage"] = "done";
+	if (_deviceId.length()) doc["deviceId"] = _deviceId;
+	bleSend(doc);
+	NX_LOG("Bluetooth: pengaturan tersimpan, restart");
+	delay(1500);
+	ESP.restart();
 }

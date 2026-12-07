@@ -1,14 +1,48 @@
 {
   "name": "NextreeIoT",
-  "version": "0.2.1",
-  "description": "Hubungkan ESP32 ke Nextree IoT Cloud: pairing lewat portal WiFi, data realtime (Firebase RTDB), kontrol relay, dan riwayat dengan store & forward.",
-  "keywords": ["iot", "esp32", "firebase", "relay", "ota", "nextree"],
+  "version": "0.3.0",
+  "description": "Hubungkan ESP32 ke Nextree IoT Cloud: setup WiFi & pairing lewat aplikasi (Bluetooth) atau portal WiFi, data realtime (Firebase RTDB), kontrol relay, riwayat dengan store & forward, dan OTA.",
+  "keywords": [
+    "iot",
+    "esp32",
+    "firebase",
+    "relay",
+    "ota",
+    "nextree",
+    "ble",
+    "bluetooth"
+  ],
   "homepage": "https://iot.nextree.id",
-  "repository": { "type": "git", "url": "https://github.com/nextreeid/nextree-iot-firmware.git" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nextreeid/nextree-iot-firmware.git"
+  },
   "license": "MIT",
-  "authors": [{ "name": "Nextree", "url": "https://nextree.id" }],
-  "frameworks": ["arduino"],
-  "platforms": ["espressif32"],
-  "dependencies": [{ "owner": "bblanchon", "name": "ArduinoJson", "version": "^7.0.0" }],
-  "examples": ["examples/*/*.ino"]
+  "authors": [
+    {
+      "name": "Nextree",
+      "url": "https://nextree.id"
+    }
+  ],
+  "frameworks": [
+    "arduino"
+  ],
+  "platforms": [
+    "espressif32"
+  ],
+  "dependencies": [
+    {
+      "owner": "bblanchon",
+      "name": "ArduinoJson",
+      "version": "^7.0.0"
+    },
+    {
+      "owner": "h2zero",
+      "name": "NimBLE-Arduino",
+      "version": "^2.0.0"
+    }
+  ],
+  "examples": [
+    "examples/*/*.ino"
+  ]
 }
