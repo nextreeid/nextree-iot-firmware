@@ -261,7 +261,7 @@ void NextreeIoT::runPortal(const String &message) {
 		          "button{margin-top:20px;width:100%;padding:12px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;font-weight:600}"
 		          ".e{background:#fef2f2;color:#b91c1c;padding:10px;border-radius:8px;font-size:13px}.m{font-family:monospace;letter-spacing:2px;text-transform:uppercase}"
 		          "</style></head><body><div class='c'><h1>Nextree IoT</h1><p>Hubungkan perangkat ke WiFi");
-		html += needCode ? F(" dan masukkan kode pairing dari console.</p>") : F(".</p>");
+		html += needCode ? F(" dan masukkan kode pairing dari aplikasi Nextree IoT.</p>") : F(".</p>");
 		if (message.length()) html += "<p class='e'>" + htmlEscape(message) + "</p>";
 		html += F("<form method='post' action='/save'><label for='s'>WiFi</label><input id='s' name='ssid' list='nets' required value='");
 		html += htmlEscape(_wifiSsid);
@@ -270,7 +270,7 @@ void NextreeIoT::runPortal(const String &message) {
 		html += F("</datalist><label for='p'>Password WiFi</label><input id='p' name='pass' type='password'>");
 		if (needCode) {
 			html += F("<label for='k'>Kode pairing</label><input id='k' name='code' class='m' required minlength='8' maxlength='9' placeholder='XXXX-XXXX' autocomplete='off'>"
-			          "<p>Buka console.nextree.id &rarr; Device &rarr; pilih device &rarr; Pairing.</p>");
+			          "<p>Buka iot.nextree.id &rarr; Device &rarr; pilih device &rarr; Pairing.</p>");
 		}
 		html += F("<button type='submit'>Simpan &amp; Hubungkan</button></form></div></body></html>");
 		server.send(200, "text/html; charset=utf-8", html);
@@ -295,7 +295,7 @@ void NextreeIoT::runPortal(const String &message) {
 		_prefs.end();
 		server.send(200, "text/html; charset=utf-8",
 		            F("<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><body style='font-family:system-ui;padding:24px'>"
-		              "<h2>Tersimpan &#10003;</h2><p>Perangkat akan restart dan terhubung. Status di console berubah menjadi <b>Online</b> dalam beberapa detik.</p></body>"));
+		              "<h2>Tersimpan &#10003;</h2><p>Perangkat akan restart dan terhubung. Status di Nextree IoT berubah menjadi <b>Online</b> dalam beberapa detik.</p></body>"));
 		delay(1500);
 		ESP.restart();
 	});
@@ -373,7 +373,7 @@ bool NextreeIoT::pair(const String &code) {
 	if (status == 401 || status == 403) {
 		_prefs.begin(PREFS_NS, false);
 		_prefs.remove("code");
-		_prefs.putString("err", status == 401 ? "Kode pairing salah atau kedaluwarsa. Buat kode baru di console." : "Device dinonaktifkan pemiliknya.");
+		_prefs.putString("err", status == 401 ? "Kode pairing salah atau kedaluwarsa. Buat kode baru di Nextree IoT." : "Device dinonaktifkan pemiliknya.");
 		_prefs.end();
 		delay(500);
 		ESP.restart();
@@ -439,7 +439,7 @@ void NextreeIoT::handleAuthFailure(int status, const String &body) {
 		_prefs.begin(PREFS_NS, false);
 		_prefs.remove("id");
 		_prefs.remove("secret");
-		_prefs.putString("err", "Kredensial device ditolak. Buat kode pairing baru di console.");
+		_prefs.putString("err", "Kredensial device ditolak. Buat kode pairing baru di Nextree IoT.");
 		_prefs.end();
 		delay(500);
 		ESP.restart();
@@ -652,7 +652,7 @@ void NextreeIoT::handleStreamEvent(const String &event, const String &data) {
 	if (path == "/") {
 		if (!payload.is<JsonObjectConst>()) return;
 		for (JsonPairConst kv : payload.as<JsonObjectConst>()) {
-			if (strcmp(kv.key().c_str(), "_ota") == 0) _otaCheck = true;  // update dikirim / dibatalkan dari console
+			if (strcmp(kv.key().c_str(), "_ota") == 0) _otaCheck = true;  // update dikirim / dibatalkan dari Nextree IoT
 			else applyControl(String(kv.key().c_str()), kv.value(), snapshot);
 		}
 		return;

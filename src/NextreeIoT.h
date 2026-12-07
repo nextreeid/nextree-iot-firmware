@@ -1,10 +1,10 @@
 /*
- * NextreeIoT — library ESP32 untuk Nextree IoT Cloud (https://console.nextree.id)
+ * NextreeIoT — library ESP32 untuk Nextree IoT Cloud (https://iot.nextree.id)
  *
  * - Pairing lewat portal WiFi (SoftAP "Nextree-XXXX") atau kredensial manual.
  * - Data live ke Firebase RTDB, perintah kontrol (relay) lewat streaming SSE.
  * - Riwayat dikirim berkala ke /api/device/ingest (store & forward saat offline).
- * - Update firmware OTA dari console (unduh, verifikasi MD5, flash, restart, lapor status).
+ * - Update firmware OTA dari Nextree IoT (unduh, verifikasi MD5, flash, restart, lapor status).
  *
  * Dependensi: ArduinoJson v7. Core: Arduino-ESP32 2.x / 3.x / 4.x.
  */
@@ -22,7 +22,7 @@
 #define NEXTREE_API_URL "https://api.nextree.id"
 #endif
 
-#define NEXTREE_IOT_VERSION "0.2.0"
+#define NEXTREE_IOT_VERSION "0.2.1"
 
 /** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
 #ifndef NEXTREE_MAX_PENDING_SAMPLES
@@ -77,7 +77,7 @@ public:
 	// ------------------------------------------------------------ konfigurasi (sebelum begin)
 	/** WiFi tetap. Tanpa ini, WiFi diambil dari portal (disimpan di NVS). */
 	void setWiFi(const char *ssid, const char *password);
-	/** Kredensial manual dari console (Device → Kredensial Manual). Tanpa ini, pairing lewat portal. */
+	/** Kredensial manual dari Nextree IoT (Device → Kredensial Manual). Tanpa ini, pairing lewat portal. */
 	void setCredentials(const char *deviceId, const char *deviceSecret);
 	void setApiUrl(const char *url);
 	void setFirmwareVersion(const char *version);
@@ -93,7 +93,7 @@ public:
 	/** Tulis balik nilai kontrol ke `state` setelah handler dijalankan (default true). */
 	void setAutoAck(bool enabled);
 
-	/** Terima update firmware OTA dari console (default true). */
+	/** Terima update firmware OTA dari Nextree IoT (default true). */
 	void setOta(bool enabled);
 
 	void onControl(const char *key, NextreeControlHandler handler);
@@ -130,7 +130,7 @@ public:
 	/** Versi firmware OTA yang menunggu dipasang ("" bila tidak ada). */
 	const String &pendingOtaVersion() const { return _ota.version; }
 
-	/** Tanyakan ke server apakah ada update OTA (otomatis saat login & saat dikirim dari console). */
+	/** Tanyakan ke server apakah ada update OTA (otomatis saat login & saat dikirim dari Nextree IoT). */
 	void checkOta() { _otaCheck = true; }
 
 	/** Hapus WiFi & kredensial dari NVS lalu restart (kembali ke mode pairing). */

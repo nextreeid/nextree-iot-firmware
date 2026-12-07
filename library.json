@@ -1,9 +1,11 @@
 {
   "name": "NextreeIoT",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Hubungkan ESP32 ke Nextree IoT Cloud: pairing lewat portal WiFi, data realtime (Firebase RTDB), kontrol relay, dan riwayat dengan store & forward.",
   "keywords": ["iot", "esp32", "firebase", "relay", "ota", "nextree"],
-  "homepage": "https://console.nextree.id",
+  "homepage": "https://iot.nextree.id",
+  "repository": { "type": "git", "url": "https://github.com/nextreeid/nextree-iot-firmware.git" },
+  "license": "MIT",
   "authors": [{ "name": "Nextree", "url": "https://nextree.id" }],
   "frameworks": ["arduino"],
   "platforms": ["espressif32"],

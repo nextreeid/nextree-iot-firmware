@@ -1,21 +1,21 @@
 # NextreeIoT — library ESP32 untuk Nextree IoT Cloud
 
-Hubungkan ESP32 ke [Nextree IoT Cloud](https://console.nextree.id): pairing lewat portal WiFi, data sensor realtime ke dashboard, kontrol relay dari web/aplikasi, dan riwayat data sesuai paket.
+Hubungkan ESP32 ke [Nextree IoT Cloud](https://iot.nextree.id): pairing lewat portal WiFi, data sensor realtime ke dashboard, kontrol relay dari web/aplikasi, dan riwayat data sesuai paket.
 
 - **Satu dependensi:** [ArduinoJson](https://arduinojson.org) v7. Firebase diakses langsung via REST + streaming (tanpa library Firebase).
-- **Pairing tanpa ngoding kredensial:** device membuka WiFi `Nextree-XXXX`; isi WiFi rumah + kode pairing dari console.
+- **Pairing tanpa ngoding kredensial:** device membuka WiFi `Nextree-XXXX`; isi WiFi rumah + kode pairing dari aplikasi Nextree IoT.
 - **Kontrol realtime:** perintah relay diterima lewat stream (< 1 dtk), status terakhir diterapkan saat boot, lalu dikonfirmasi otomatis ke dashboard.
 - **Riwayat dengan store & forward:** sampel ditahan saat offline (default 120) dan dikirim per interval paket.
-- **Update OTA:** unggah `.bin` di console → device mengunduh, memverifikasi MD5, memasang, restart, lalu melapor.
+- **Update OTA:** unggah `.bin` di Nextree IoT → device mengunduh, memverifikasi MD5, memasang, restart, lalu melapor.
 - **Reset pabrik:** tahan tombol BOOT 5 detik.
 
 ## Mulai cepat
 
-1. Di console: **Device → Tambah Device**, pilih template (mis. *Demo: Suhu + Relay*).
-2. Instal library ini + **ArduinoJson** (Library Manager), board ESP32.
-3. Buka contoh **QuickStart**, upload.
+1. Di [Nextree IoT](https://iot.nextree.id): buat project → **Tambah device** → pilih template.
+2. Instal library ini lewat **Library Manager** (cari "NextreeIoT"; ArduinoJson ikut terpasang) dan board **esp32** lewat Boards Manager.
+3. Di halaman device → **Firmware**, unduh sketch yang sudah disesuaikan dengan rangkaian device (atau buka contoh **QuickStart** untuk mencoba), lalu upload.
 4. Sambungkan HP ke WiFi `Nextree-XXXX` → portal terbuka → isi WiFi + **kode pairing** dari halaman device.
-5. Status device di console berubah **Online**; tambahkan widget di Dashboard.
+5. Status device berubah **Online**; data tampil di dashboard bawaan template.
 
 ```cpp
 #include <NextreeIoT.h>
@@ -39,7 +39,7 @@ void loop() {
 }
 ```
 
-Key di `write()` / `onControl()` harus sama dengan **key datastream** di console (huruf/angka/underscore, mis. `temp`, `relay1`, `power_kw`). Key yang tidak terdaftar tetap tampil live tetapi tidak disimpan di riwayat.
+Key di `write()` / `onControl()` harus sama dengan **key datastream** di Nextree IoT (huruf/angka/underscore, mis. `temp`, `relay1`, `power_kw`). Key yang tidak terdaftar tetap tampil live tetapi tidak disimpan di riwayat.
 
 ## Contoh
 
@@ -62,8 +62,8 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di console
 | `onStateChange(fn)` | `Provisioning`, `ConnectingWiFi`, `Pairing`, `Authenticating`, `Online`, `Offline`, `Suspended` |
 | `setAutoAck(bool)` | Konfirmasi nilai kontrol ke dashboard setelah handler (default `true`) |
 | `setResetButton(pin, ms)` | Tombol reset pabrik (default GPIO0, 5000 ms; `-1` = nonaktif) |
-| `setFirmwareVersion(v)` | Ditampilkan di console; samakan dengan versi yang diisi saat unggah OTA |
-| `setOta(bool)` | Terima update OTA dari console (default `true`) |
+| `setFirmwareVersion(v)` | Ditampilkan di Nextree IoT; samakan dengan versi yang diisi saat unggah OTA |
+| `setOta(bool)` | Terima update OTA dari Nextree IoT (default `true`) |
 | `onOtaRequest(fn)` | `fn(const char* version) → bool`; `false` = tunda (ditanya lagi 1 menit kemudian) |
 | `onOtaProgress(fn)` | `fn(size_t written, size_t total)` selama unduhan |
 | `checkOta()` | Paksa cek update sekarang (normalnya otomatis) |
@@ -80,7 +80,7 @@ Interval riwayat mengikuti paket (Free 60 dtk → Ultimate 5 dtk) dan diatur oto
    - **Arduino IDE:** *Sketch → Export Compiled Binary* → pakai `<sketch>.ino.bin` (bukan `.merged.bin` / `.bootloader.bin`).
    - **PlatformIO:** `.pio/build/<env>/firmware.bin`.
 3. Di Nextree IoT: **Device → Firmware → Update OTA**, unggah `.bin` + versi, *Kirim ke device*.
-4. Device menerima perintah lewat stream (atau saat login berikutnya), status di console: *Menunggu → Mengunduh → Terpasang → Berhasil*.
+4. Device menerima perintah lewat stream (atau saat login berikutnya), status di Nextree IoT: *Menunggu → Mengunduh → Terpasang → Berhasil*.
 
 ```cpp
 iot.onOtaRequest([](const char *version) {
@@ -94,7 +94,7 @@ iot.onOtaProgress([](size_t done, size_t total) {
 
 Catatan:
 
-- Skema partisi harus punya 2 slot app (default Arduino/PlatformIO sudah). *Huge APP (no OTA)* akan gagal dengan pesan di console.
+- Skema partisi harus punya 2 slot app (default Arduino/PlatformIO sudah). *Huge APP (no OTA)* akan gagal dengan pesan di Nextree IoT.
 - File diverifikasi MD5 sebelum dipasang; header `.bin` dicek server (harus image aplikasi untuk chip yang sama dengan device).
 - Unduhan terputus dicoba ulang (maks. 5 kali, termasuk bila device restart di tengah unduhan) lalu dilaporkan gagal.
 - Firmware baru **harus memakai NextreeIoT** agar bisa melapor "berhasil" dan menerima update berikutnya. Bila firmware baru tidak pernah online, status tetap *Terpasang* — perbaiki lewat USB.
