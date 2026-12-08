@@ -23,7 +23,7 @@
 #define NEXTREE_API_URL "https://api.nextree.id"
 #endif
 
-#define NEXTREE_IOT_VERSION "0.4.0"
+#define NEXTREE_IOT_VERSION "0.5.0"
 
 /** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
 #ifndef NEXTREE_MAX_PENDING_SAMPLES
@@ -104,6 +104,15 @@ public:
 	 * ESP32-S2. Matikan untuk menghemat ±40 KB RAM.
 	 */
 	void setBle(bool enabled);
+	/**
+	 * Default (false): Bluetooth hanya menyala saat dibutuhkan, agar RAM & radio dipakai WiFi:
+	 *   - selama belum ada WiFi / belum dipasangkan (menunggu setup),
+	 *   - 3 menit pertama setelah device menyala (ganti WiFi: cabut-colok device lalu buka aplikasi),
+	 *   - bila tidak online lebih dari 2 menit (mis. router diganti).
+	 * Di luar itu Bluetooth dimatikan (tidak saat aplikasi sedang tersambung).
+	 * `true` = Bluetooth selalu menyala (perilaku ≤ 0.4).
+	 */
+	void setBleAlwaysOn(bool enabled);
 	/** Bluetooth setup aktif (advertising / terhubung ke aplikasi). */
 	bool bleActive() const { return _ble.active(); }
 
@@ -177,6 +186,7 @@ private:
 	NextreeStateHandler _stateHandler;
 	bool _otaEnabled = true;
 	bool _bleEnabled = true;
+	bool _bleAlwaysOn = false;
 	NextreeOtaRequestHandler _otaRequestHandler;
 	NextreeOtaProgressHandler _otaProgressHandler;
 
@@ -231,6 +241,7 @@ private:
 	bool _bleAuthed = false;
 	uint8_t _bleAuthFails = 0;
 	bool _bleBusy = false;
+	uint32_t _notOnlineSince = 0;  // millis saat terakhir keluar dari Online (0 = sedang online)
 
 	void setState(NextreeState s);
 	void loadPrefs();
@@ -274,6 +285,9 @@ private:
 	void confirmOtaBoot();
 
 	void bleStart();
+	void bleStop(const char *reason);
+	/** Nyalakan / matikan Bluetooth sesuai aturan di `setBleAlwaysOn`. Dipanggil dari `loop()`. */
+	void bleUpdate(uint32_t now);
 	void bleService();
 	void bleHandle(const String &line);
 	void bleSend(JsonDocument &doc);

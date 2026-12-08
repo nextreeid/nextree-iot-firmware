@@ -66,6 +66,7 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di Nextree
 | `setFirmwareVersion(v)` | Ditampilkan di Nextree IoT; samakan dengan versi yang diisi saat unggah OTA |
 | `setOta(bool)` | Terima update OTA dari Nextree IoT (default `true`) |
 | `setBle(bool)` | Setup lewat aplikasi (Bluetooth), default `true`; `false` menghemat ±40 KB RAM |
+| `setBleAlwaysOn(bool)` | Default `false`: Bluetooth hanya menyala saat dibutuhkan (lihat *Setup lewat Bluetooth*); `true` = selalu menyala (perilaku ≤ 0.4) |
 | `onOtaRequest(fn)` | `fn(const char* version) → bool`; `false` = tunda (ditanya lagi 1 menit kemudian) |
 | `onOtaProgress(fn)` | `fn(size_t written, size_t total)` selama unduhan |
 | `checkOta()` | Paksa cek update sekarang (normalnya otomatis) |
@@ -104,7 +105,18 @@ Catatan:
 
 ## Setup lewat Bluetooth
 
-Device mengiklankan diri sebagai `Nextree-XXXX` (BLE, layanan `6e5a0001-8f3c-4a7b-9d2e-4e5854524545`) sepanjang waktu — saat belum dipasang, saat WiFi gagal, maupun saat online — sehingga WiFi bisa diganti tanpa reset pabrik.
+Device mengiklankan diri sebagai `Nextree-XXXX` (BLE, layanan `6e5a0001-8f3c-4a7b-9d2e-4e5854524545`) **hanya saat dibutuhkan** (sejak 0.5.0), agar RAM dan radio dipakai WiFi:
+
+| Kondisi | Bluetooth |
+|---|---|
+| Belum ada WiFi / belum dipasangkan (menunggu setup) | menyala |
+| 3 menit pertama setelah device menyala | menyala |
+| Tidak online lebih dari 2 menit (WiFi/router putus, server tak terjangkau) | menyala |
+| Online, di luar 3 menit pertama | **mati** (`NimBLEDevice::deinit`, RAM dikembalikan) |
+| Aplikasi sedang tersambung | tidak dimatikan sampai aplikasi terputus |
+| Update OTA berjalan | tidak dinyalakan |
+
+**Ganti WiFi saat device masih online:** cabut-colok (atau tekan EN/RESET) device, lalu dalam 3 menit buka aplikasi → *Atur lewat Bluetooth*. Router diganti/dimatikan → Bluetooth menyala sendiri setelah 2 menit. `iot.setBleAlwaysOn(true)` mengembalikan perilaku lama (selalu menyala). Log Serial: `Bluetooth aktif …` / `Bluetooth dimatikan (device online) — heap bebas A → B byte`.
 
 - **Belum dipasangkan:** siapa pun yang dekat bisa mengatur, kode pairing wajib.
 - **Sudah dipasangkan:** hanya pemilik. Aplikasi meminta bukti ke server (`POST /api/iot/devices/:id/ble-proof`) = HMAC-SHA256 dengan kunci SHA-256 secret device atas nonce acak per koneksi; device memverifikasinya sendiri. Salah 5× → sambung ulang.
@@ -121,12 +133,24 @@ Catatan:
 
 ## Perilaku
 
-- **Boot:** belum ada WiFi / kode pairing → menunggu setup lewat aplikasi (Bluetooth). WiFi tersimpan tapi gagal → `loop()` terus mencoba (router mungkin belum menyala setelah listrik padam); WiFi baru bisa diatur lewat aplikasi kapan saja. WiFi tersimpan tidak pernah dihapus karena gagal terhubung.
+- **Boot:** belum ada WiFi / kode pairing → menunggu setup lewat aplikasi (Bluetooth). WiFi tersimpan tapi gagal → `loop()` terus mencoba (router mungkin belum menyala setelah listrik padam); WiFi baru bisa diatur lewat aplikasi (Bluetooth tetap menyala selama belum online). WiFi tersimpan tidak pernah dihapus karena gagal terhubung.
 - **Pairing tertunda** (WiFi/server belum siap saat menyala) → dicoba ulang di `loop()`; kode tetap tersimpan. Kode salah/kedaluwarsa → kembali menunggu setup lewat aplikasi, dengan pesan.
 - **Kredensial ditolak** (secret dirotasi / device dihapus) 3× berturut-turut → kembali ke mode pairing dengan pesan (sekali gagal karena gangguan server tidak menghapus kredensial).
 - **Device dinonaktifkan / langganan habis** → status `Suspended`, mencoba ulang berkala (maks. 5 menit).
 - **Offline** → sampel ditahan (`NEXTREE_MAX_PENDING_SAMPLES`, default 120), dikirim saat online.
 - **Jam device** disinkronkan via NTP; sebelum sinkron, server memberi cap waktu.
+
+## Troubleshooting: saklar di dashboard tidak berpengaruh
+
+Buka Serial Monitor (115200), tekan RESET, lalu klik saklar di dashboard:
+
+| Log | Artinya |
+|---|---|
+| `stream kontrol terhubung (/devices/…/control)` | Device mendengarkan perintah — harus muncul setelah online |
+| `stream: gagal terhubung … (TLS …) — heap bebas …, blok terbesar …` | Koneksi perintah gagal. Blok terbesar < ±40 KB = RAM kurang untuk TLS |
+| `kontrol lampu = true` | Perintah diterima & handler dijalankan. Bila aktuator tetap diam → periksa kabel / logika aktif-LOW relay |
+| `kontrol relay1 diabaikan — tidak ada iot.onControl("relay1")` | Key widget dashboard tidak sama dengan key di sketch |
+| tidak ada baris `kontrol …` | Perintah tidak sampai: widget terikat ke device lain, atau stream belum terhubung |
 
 ## Keamanan
 

@@ -19,6 +19,7 @@ std::string rxBuffer;
 std::deque<std::string> lines;
 volatile uint32_t gen = 0;
 volatile uint16_t connHandle = 0xFFFF;
+volatile bool running = false;  // false sejak end() dimulai — callback tidak boleh menyalakan advertising lagi
 
 class ServerCallbacks : public NimBLEServerCallbacks {
 	void onConnect(NimBLEServer *, NimBLEConnInfo &info) override {
@@ -36,7 +37,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 		connHandle = 0xFFFF;
 		gen = gen + 1;
 		xSemaphoreGive(lock);
-		NimBLEDevice::startAdvertising();
+		if (running) NimBLEDevice::startAdvertising();
 	}
 };
 
@@ -58,27 +59,56 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 	}
 };
 
+// Statis: BLE bisa dinyalakan-dimatikan berkali-kali (begin/end) tanpa alokasi callback baru.
+// NimBLE tidak menghapus callback karakteristik saat deinit, jadi `new` di sini akan bocor tiap siklus.
+ServerCallbacks serverCallbacks;
+RxCallbacks rxCallbacks;
+
+/** Kosongkan antrean & tandai tidak terhubung (sesi lama tidak terbawa ke start berikutnya). */
+void resetSession() {
+	xSemaphoreTake(lock, portMAX_DELAY);
+	rxBuffer.clear();
+	rxBuffer.shrink_to_fit();
+	lines.clear();
+	connHandle = 0xFFFF;
+	gen = gen + 1;
+	xSemaphoreGive(lock);
+}
+
 }  // namespace
 
 bool NextreeBleLink::begin(const String &name, const uint8_t mac[6], bool paired) {
 	if (_active) return true;
 	_name = name;
 	memcpy(_mac, mac, 6);
-	lock = xSemaphoreCreateMutex();
+	if (!lock) lock = xSemaphoreCreateMutex();  // sekali seumur program
 	if (!lock) return false;
+	resetSession();
 
-	NimBLEDevice::init(name.c_str());
+	if (!NimBLEDevice::init(name.c_str())) return false;
 	NimBLEDevice::setMTU(247);
 	server = NimBLEDevice::createServer();
-	server->setCallbacks(new ServerCallbacks());
+	server->setCallbacks(&serverCallbacks, false);
 	NimBLEService *svc = server->createService(NEXTREE_BLE_SERVICE_UUID);
 	NimBLECharacteristic *rx =
 	    svc->createCharacteristic(NEXTREE_BLE_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
-	rx->setCallbacks(new RxCallbacks());
+	rx->setCallbacks(&rxCallbacks);
 	tx = svc->createCharacteristic(NEXTREE_BLE_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
 	advertise(paired);
+	running = true;
 	_active = true;
 	return true;
+}
+
+void NextreeBleLink::end() {
+	if (!_active) return;
+	running = false;
+	_active = false;  // dulu, agar sendLine/readLine/connected berhenti memakai objek yang akan dihapus
+	NimBLEDevice::getAdvertising()->stop();
+	NimBLEDevice::deinit(true);  // menghapus server, service, karakteristik, advertising
+	server = nullptr;
+	tx = nullptr;
+	resetSession();
 }
 
 void NextreeBleLink::advertise(bool paired) {
@@ -148,6 +178,7 @@ void NextreeBleLink::sendLine(const String &line) {
 #else  // tanpa BLE: semua no-op
 
 bool NextreeBleLink::begin(const String &, const uint8_t[6], bool) { return false; }
+void NextreeBleLink::end() {}
 void NextreeBleLink::setPaired(bool) {}
 void NextreeBleLink::advertise(bool) {}
 bool NextreeBleLink::connected() const { return false; }

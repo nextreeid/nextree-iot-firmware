@@ -23,6 +23,11 @@ class NextreeBleLink {
 public:
 	/** Mulai GATT server + advertising. `mac` = 6 byte MAC WiFi (dicantumkan di scan response). */
 	bool begin(const String &name, const uint8_t mac[6], bool paired);
+	/**
+	 * Hentikan advertising, matikan stack NimBLE, dan kembalikan RAM-nya. `begin()` boleh dipanggil lagi
+	 * sesudahnya. Jangan dipanggil dari callback NimBLE.
+	 */
+	void end();
 	/** Perbarui flag "sudah dipasangkan" di data advertising. */
 	void setPaired(bool paired);
 	bool active() const { return _active; }

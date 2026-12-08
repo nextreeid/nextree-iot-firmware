@@ -23,6 +23,10 @@ static const uint8_t AUTH_REJECT_LIMIT = 3;
 static const size_t MAX_LINE = 4096;
 static const uint8_t OTA_MAX_TRIES = 5;                            // termasuk percobaan yang terputus restart
 static const uint32_t OTA_DEFER_MS = 60UL * 1000UL;                // onOtaRequest() menolak → tanya lagi
+// Bluetooth (lihat setBleAlwaysOn): menyala sejak boot selama ini, lalu hanya bila tidak online selama
+// BLE_OFFLINE_MS berturut-turut.
+static const uint32_t BLE_BOOT_WINDOW_MS = 3UL * 60UL * 1000UL;
+static const uint32_t BLE_OFFLINE_MS = 2UL * 60UL * 1000UL;
 
 const char *nextreeStateName(NextreeState s) {
 	switch (s) {
@@ -70,6 +74,7 @@ void NextreeIoT::setSetupName(const char *prefix) { _setupPrefix = prefix; }
 void NextreeIoT::setAutoAck(bool enabled) { _autoAck = enabled; }
 void NextreeIoT::setOta(bool enabled) { _otaEnabled = enabled; }
 void NextreeIoT::setBle(bool enabled) { _bleEnabled = enabled; }
+void NextreeIoT::setBleAlwaysOn(bool enabled) { _bleAlwaysOn = enabled; }
 void NextreeIoT::onOtaRequest(NextreeOtaRequestHandler handler) { _otaRequestHandler = handler; }
 void NextreeIoT::onOtaProgress(NextreeOtaProgressHandler handler) { _otaProgressHandler = handler; }
 
@@ -82,6 +87,8 @@ void NextreeIoT::onStateChange(NextreeStateHandler handler) { _stateHandler = ha
 void NextreeIoT::setState(NextreeState s) {
 	if (_state == s) return;
 	_state = s;
+	if (s == NextreeState::Online) _notOnlineSince = 0;
+	else if (!_notOnlineSince) _notOnlineSince = millis() | 1;
 	NX_LOG("status: %s", nextreeStateName(s));
 	if (_stateHandler) _stateHandler(s);
 }
@@ -119,7 +126,8 @@ bool NextreeIoT::begin() {
 
 	if (!connectWiFi(20000)) {
 		// Router bisa saja belum siap (mis. listrik baru menyala): loop() terus mencoba dan WiFi tersimpan
-		// tidak dihapus. WiFi baru bisa diatur kapan saja lewat aplikasi (Bluetooth selalu aktif).
+		// tidak dihapus. WiFi baru bisa diatur lewat aplikasi: Bluetooth menyala di 3 menit pertama dan
+		// bila tidak online lebih dari 2 menit (lihat bleUpdate).
 		NX_LOG("WiFi \"%s\" belum terhubung — mencoba terus di loop()", _wifiSsid.c_str());
 		_wifiDownSince = millis() | 1;
 		setState(NextreeState::Offline);
@@ -142,6 +150,7 @@ void NextreeIoT::loop() {
 	uint32_t now = millis();
 
 	bleService();
+	bleUpdate(now);
 
 	if (WiFi.status() != WL_CONNECTED) {
 		if (_state == NextreeState::Online) {
@@ -324,6 +333,7 @@ String NextreeIoT::setupName() {
 void NextreeIoT::waitForSetup(const String &message) {
 	setState(NextreeState::Provisioning);
 	closeStream();
+	bleStart();  // bisa sudah dimatikan (dipanggil dari loop() saat kode pairing hilang)
 	WiFi.disconnect(true);
 	WiFi.mode(WIFI_STA);  // untuk perintah "scan" dari aplikasi
 	if (message.length()) NX_LOG("%s", message.c_str());
@@ -337,6 +347,7 @@ void NextreeIoT::waitForSetup(const String &message) {
 	uint32_t started = millis();
 	while (true) {
 		checkResetButton();
+		bleStart();  // coba ulang (berjeda) bila gagal dinyalakan
 		bleService();
 		if (_ble.connected()) started = millis();  // jangan restart saat aplikasi sedang mengatur device
 		if (_ble.active() && millis() - started > SETUP_RESTART_MS) {
@@ -574,7 +585,12 @@ bool NextreeIoT::openStream() {
 		secure(_stream);
 		_stream.setTimeout(10);
 		if (!_stream.connect(host.c_str(), 443)) {
-			NX_LOG("stream: gagal terhubung ke %s", host.c_str());
+			char tlsError[96] = {0};
+			int code = _stream.lastError(tlsError, sizeof(tlsError));
+			// Heap kecil / blok terbesar < ±40 KB = TLS kehabisan RAM (mis. Bluetooth + sketch besar).
+			NX_LOG("stream: gagal terhubung ke %s (TLS %d: %s) — heap bebas %u, blok terbesar %u byte, BLE %s",
+			       host.c_str(), code, tlsError, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+			       _ble.active() ? "aktif" : "mati");
 			return false;
 		}
 		_stream.print(String("GET ") + path + " HTTP/1.1\r\nHost: " + host +
@@ -614,7 +630,7 @@ bool NextreeIoT::openStream() {
 		_line = "";
 		_event = "";
 		_streamLastData = millis();
-		NX_LOG("stream kontrol terhubung");
+		NX_LOG("stream kontrol terhubung (/%s) — heap bebas %u byte", _pathControl.c_str(), (unsigned)ESP.getFreeHeap());
 		return true;
 	}
 	return false;
@@ -727,6 +743,8 @@ void NextreeIoT::applyControl(const String &key, JsonVariantConst value, bool fo
 		}
 		return;
 	}
+	// Key dashboard tidak cocok dengan sketch — sebab umum "saklar tidak berpengaruh".
+	NX_LOG("kontrol %s diabaikan — tidak ada iot.onControl(\"%s\") di sketch", key.c_str(), key.c_str());
 }
 
 // ============================================================================= data
@@ -1128,10 +1146,40 @@ String randomHex(size_t bytes) {
 
 void NextreeIoT::bleStart() {
 	if (!_bleEnabled || !NEXTREE_HAS_BLE || _ble.active()) return;
+	static uint32_t retryAt = 0;  // jeda setelah gagal agar loop() tidak mencoba init tiap iterasi
+	if (retryAt && (int32_t)(millis() - retryAt) < 0) return;
 	uint8_t mac[6];
 	esp_read_mac(mac, ESP_MAC_WIFI_STA);
-	if (_ble.begin(setupName(), mac, !_deviceSecret.isEmpty()))
+	if (_ble.begin(setupName(), mac, !_deviceSecret.isEmpty())) {
+		retryAt = 0;
 		NX_LOG("Bluetooth aktif: \"%s\" — atur WiFi & pairing dari aplikasi Nextree IoT", setupName().c_str());
+	} else {
+		retryAt = (millis() + 30000UL) | 1;
+		NX_LOG("Bluetooth gagal dinyalakan (heap bebas %u byte) — dicoba lagi 30 detik", (unsigned)ESP.getFreeHeap());
+	}
+}
+
+void NextreeIoT::bleStop(const char *reason) {
+	if (!_ble.active()) return;
+	uint32_t before = ESP.getFreeHeap();
+	_ble.end();
+	NX_LOG("Bluetooth dimatikan (%s) — heap bebas %u → %u byte", reason, (unsigned)before, (unsigned)ESP.getFreeHeap());
+}
+
+void NextreeIoT::bleUpdate(uint32_t now) {
+	if (!_bleEnabled || !NEXTREE_HAS_BLE) return;
+	static bool bootWindowOver = false;  // sekali lewat, tidak kembali saat millis() melimpah (±49 hari)
+	if (!bootWindowOver && now >= BLE_BOOT_WINDOW_MS) bootWindowOver = true;
+
+	const bool offlineLong = _notOnlineSince && now - _notOnlineSince > BLE_OFFLINE_MS &&
+	                         _state != NextreeState::Updating;  // OTA butuh seluruh RAM
+	if (_bleAlwaysOn || !bootWindowOver || offlineLong) {
+		bleStart();  // no-op bila sudah menyala
+		return;
+	}
+	// Jangan putuskan aplikasi yang sedang mengatur device; dicek lagi setelah terputus.
+	if (_ble.active() && !_ble.connected() && !_bleBusy)
+		bleStop(_state == NextreeState::Online ? "device online" : "offline < 2 menit");
 }
 
 void NextreeIoT::bleService() {
