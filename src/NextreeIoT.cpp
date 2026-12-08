@@ -1,8 +1,6 @@
 #include "NextreeIoT.h"
 
 #include <HTTPClient.h>
-#include <WebServer.h>
-#include <DNSServer.h>
 #include <Update.h>
 #include <esp_ota_ops.h>
 #include <esp_random.h>
@@ -17,11 +15,9 @@
 static const char *PREFS_NS = "nextree";
 static const uint32_t CONFIG_REFRESH_MS = 6UL * 3600UL * 1000UL;  // ambil ulang konfigurasi tiap 6 jam
 static const uint32_t STREAM_IDLE_MS = 90UL * 1000UL;              // RTDB kirim keep-alive ±30 dtk
-static const uint32_t PORTAL_TIMEOUT_MS = 15UL * 60UL * 1000UL;
-// WiFi tersimpan tapi belum pernah terhubung sejak menyala (router mati / pindah) → portal setelah jeda
-// ini, lalu restart & coba lagi setelah PORTAL_RETRY_MS. Bluetooth tersedia sepanjang waktu.
-static const uint32_t PORTAL_FALLBACK_MS = 3UL * 60UL * 1000UL;
-static const uint32_t PORTAL_RETRY_MS = 5UL * 60UL * 1000UL;
+// Menunggu setup lewat Bluetooth: restart berkala (bila tidak ada aplikasi yang tersambung) agar
+// stack Bluetooth/WiFi kembali bersih.
+static const uint32_t SETUP_RESTART_MS = 15UL * 60UL * 1000UL;
 // Secret ditolak (401) sebanyak ini berturut-turut baru dihapus (hindari reset karena gangguan sesaat).
 static const uint8_t AUTH_REJECT_LIMIT = 3;
 static const size_t MAX_LINE = 4096;
@@ -31,7 +27,7 @@ static const uint32_t OTA_DEFER_MS = 60UL * 1000UL;                // onOtaReque
 const char *nextreeStateName(NextreeState s) {
 	switch (s) {
 		case NextreeState::Idle: return "idle";
-		case NextreeState::Provisioning: return "portal";
+		case NextreeState::Provisioning: return "setup";
 		case NextreeState::ConnectingWiFi: return "wifi";
 		case NextreeState::Pairing: return "pairing";
 		case NextreeState::Authenticating: return "auth";
@@ -70,7 +66,7 @@ void NextreeIoT::setResetButton(int pin, uint32_t holdMs) {
 	_resetPin = pin;
 	_resetHoldMs = holdMs;
 }
-void NextreeIoT::setPortalName(const char *prefix) { _portalPrefix = prefix; }
+void NextreeIoT::setSetupName(const char *prefix) { _setupPrefix = prefix; }
 void NextreeIoT::setAutoAck(bool enabled) { _autoAck = enabled; }
 void NextreeIoT::setOta(bool enabled) { _otaEnabled = enabled; }
 void NextreeIoT::setBle(bool enabled) { _bleEnabled = enabled; }
@@ -117,12 +113,13 @@ bool NextreeIoT::begin() {
 
 	bleStart();
 
-	// Belum punya WiFi atau belum punya kredensial & kode pairing → portal + Bluetooth (restart setelah disimpan).
-	if (_wifiSsid.isEmpty() || (_deviceSecret.isEmpty() && code.isEmpty())) runPortal(lastError, PORTAL_TIMEOUT_MS);
+	// Belum punya WiFi atau belum punya kredensial & kode pairing → tunggu setup lewat aplikasi
+	// (Bluetooth). Device restart setelah disimpan.
+	if (_wifiSsid.isEmpty() || (_deviceSecret.isEmpty() && code.isEmpty())) waitForSetup(lastError);
 
 	if (!connectWiFi(20000)) {
-		// Jangan langsung membuka portal: router bisa saja belum siap (mis. listrik baru menyala). loop()
-		// terus mencoba; WiFi tersimpan tidak dihapus. Portal baru dibuka bila tetap gagal beberapa menit.
+		// Router bisa saja belum siap (mis. listrik baru menyala): loop() terus mencoba dan WiFi tersimpan
+		// tidak dihapus. WiFi baru bisa diatur kapan saja lewat aplikasi (Bluetooth selalu aktif).
 		NX_LOG("WiFi \"%s\" belum terhubung — mencoba terus di loop()", _wifiSsid.c_str());
 		_wifiDownSince = millis() | 1;
 		setState(NextreeState::Offline);
@@ -159,12 +156,6 @@ void NextreeIoT::loop() {
 			if (WiFi.SSID() == _wifiSsid) WiFi.reconnect();
 			else WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
 		}
-		// Belum pernah terhubung sejak menyala → buka portal (mungkin WiFi berganti). Tidak saat aplikasi
-		// sedang terhubung lewat Bluetooth. Portal restart sendiri lalu mencoba WiFi tersimpan lagi.
-		if (!_wifiFixed && !_wifiEverConnected && !_ble.connected() && now - _wifiDownSince > PORTAL_FALLBACK_MS) {
-			runPortal("Gagal terhubung ke WiFi \"" + _wifiSsid + "\". Periksa nama & password, atau biarkan — device mencoba lagi otomatis.",
-			          PORTAL_RETRY_MS);
-		}
 		return;
 	}
 	if (_wifiDownSince) {
@@ -180,7 +171,7 @@ void NextreeIoT::loop() {
 			_prefs.begin(PREFS_NS, true);
 			String code = _prefs.getString("code", "");
 			_prefs.end();
-			if (code.isEmpty()) runPortal("Masukkan kode pairing dari Nextree IoT.", PORTAL_TIMEOUT_MS);
+			if (code.isEmpty()) waitForSetup("Masukkan kode pairing lewat aplikasi Nextree IoT.");
 			if (!pair(code)) {
 				_retryDelay = min<uint32_t>(_retryDelay * 2, 300000);
 				return;
@@ -246,7 +237,6 @@ bool NextreeIoT::connectWiFi(uint32_t timeoutMs) {
 }
 
 void NextreeIoT::onWiFiUp() {
-	_wifiEverConnected = true;
 	NX_LOG("WiFi terhubung, IP %s, RSSI %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
 	if (!_timeConfigured) {
 		configTime(0, 0, "pool.ntp.org", "time.google.com");
@@ -318,131 +308,42 @@ bool NextreeIoT::tryWiFi(const String &ssid, const String &pass, uint32_t timeou
 	return false;
 }
 
-/** Nama SoftAP & Bluetooth: "<prefix>-XXXX" (2 byte terakhir MAC WiFi). */
+/** Nama Bluetooth: "<prefix>-XXXX" (2 byte terakhir MAC WiFi). */
 String NextreeIoT::setupName() {
 	uint8_t mac[6];
 	esp_read_mac(mac, ESP_MAC_WIFI_STA);  // dari eFuse — valid sebelum WiFi aktif
 	char name[40];
-	snprintf(name, sizeof(name), "%s-%02X%02X", _portalPrefix.c_str(), mac[4], mac[5]);
+	snprintf(name, sizeof(name), "%s-%02X%02X", _setupPrefix.c_str(), mac[4], mac[5]);
 	return name;
 }
 
-static String htmlEscape(const String &s) {
-	String out;
-	out.reserve(s.length());
-	for (char c : s) {
-		switch (c) {
-			case '&': out += "&amp;"; break;
-			case '<': out += "&lt;"; break;
-			case '>': out += "&gt;"; break;
-			case '"': out += "&quot;"; break;
-			case '\'': out += "&#39;"; break;
-			default: out += c;
-		}
-	}
-	return out;
-}
-
-/** Portal WiFi + kode pairing (Bluetooth tetap aktif). Tidak kembali: restart setelah disimpan / timeout. */
-void NextreeIoT::runPortal(const String &message, uint32_t timeoutMs) {
+/**
+ * Menunggu setup WiFi & pairing lewat aplikasi Nextree IoT (Bluetooth). Tidak kembali: device restart
+ * setelah aplikasi menyimpan, atau berkala bila tidak ada aplikasi yang tersambung.
+ */
+void NextreeIoT::waitForSetup(const String &message) {
 	setState(NextreeState::Provisioning);
 	closeStream();
 	WiFi.disconnect(true);
-	WiFi.mode(WIFI_AP_STA);
-	delay(100);
-
-	String apName = setupName();
-
-	std::vector<String> networks;
-	int found = WiFi.scanNetworks();
-	for (int i = 0; i < found && networks.size() < 20; i++) {
-		String ssid = WiFi.SSID(i);
-		bool dup = ssid.isEmpty();
-		for (auto &n : networks) dup = dup || n == ssid;
-		if (!dup) networks.push_back(ssid);
+	WiFi.mode(WIFI_STA);  // untuk perintah "scan" dari aplikasi
+	if (message.length()) NX_LOG("%s", message.c_str());
+	if (_ble.active()) {
+		NX_LOG("menunggu setup: buka aplikasi Nextree IoT → pilih device → Atur lewat Bluetooth → \"%s\"",
+		       setupName().c_str());
+	} else {
+		NX_LOG("Bluetooth tidak tersedia (ESP32-S2 / setBle(false) / NEXTREE_NO_BLE) — isi WiFi & kredensial "
+		       "dengan setWiFi() dan setCredentials() (lihat contoh ManualCredentials)");
 	}
-	WiFi.scanDelete();
-
-	WiFi.softAP(apName.c_str());
-	IPAddress ip = WiFi.softAPIP();
-	NX_LOG("portal aktif: sambungkan ke WiFi \"%s\" lalu buka http://%s (atau pakai aplikasi Nextree IoT lewat Bluetooth)",
-	       apName.c_str(), ip.toString().c_str());
-
-	DNSServer dns;
-	dns.start(53, "*", ip);
-	WebServer server(80);
-	const bool needCode = _deviceSecret.isEmpty();
-
-	server.on("/", HTTP_GET, [&]() {
-		String html;
-		html.reserve(4096);
-		html += F("<!doctype html><html lang='id'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-		          "<title>Nextree IoT</title><style>"
-		          "body{font-family:system-ui,sans-serif;background:#f4f6f8;margin:0;padding:24px;color:#0f172a}"
-		          ".c{max-width:420px;margin:auto;background:#fff;border-radius:12px;padding:24px;box-shadow:0 2px 12px #0001}"
-		          "h1{font-size:20px;margin:0 0 4px}p{color:#475569;font-size:14px}label{display:block;font-size:13px;font-weight:600;margin:14px 0 6px}"
-		          "input,select{width:100%;box-sizing:border-box;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font-size:15px}"
-		          "button{margin-top:20px;width:100%;padding:12px;border:0;border-radius:8px;background:#0f766e;color:#fff;font-size:15px;font-weight:600}"
-		          ".e{background:#fef2f2;color:#b91c1c;padding:10px;border-radius:8px;font-size:13px}.m{font-family:monospace;letter-spacing:2px;text-transform:uppercase}"
-		          "</style></head><body><div class='c'><h1>Nextree IoT</h1><p>Hubungkan perangkat ke WiFi");
-		html += needCode ? F(" dan masukkan kode pairing dari aplikasi Nextree IoT.</p>") : F(".</p>");
-		if (message.length()) html += "<p class='e'>" + htmlEscape(message) + "</p>";
-		html += F("<form method='post' action='/save'><label for='s'>WiFi</label><input id='s' name='ssid' list='nets' required value='");
-		html += htmlEscape(_wifiSsid);
-		html += F("'><datalist id='nets'>");
-		for (auto &n : networks) html += "<option value='" + htmlEscape(n) + "'>";
-		html += F("</datalist><label for='p'>Password WiFi</label><input id='p' name='pass' type='password'>");
-		if (needCode) {
-			html += F("<label for='k'>Kode pairing</label><input id='k' name='code' class='m' required minlength='8' maxlength='9' placeholder='XXXX-XXXX' autocomplete='off'>"
-			          "<p>Buka iot.nextree.id &rarr; Device &rarr; pilih device &rarr; Pairing.</p>");
-		}
-		html += F("<button type='submit'>Simpan &amp; Hubungkan</button></form></div></body></html>");
-		server.send(200, "text/html; charset=utf-8", html);
-	});
-
-	server.on("/save", HTTP_POST, [&]() {
-		String ssid = server.arg("ssid");
-		String pass = server.arg("pass");
-		String code = server.arg("code");
-		code.toUpperCase();
-		code.replace("-", "");
-		code.replace(" ", "");
-		if (ssid.isEmpty() || (needCode && code.length() != 8)) {
-			server.send(400, "text/plain; charset=utf-8", "WiFi dan kode pairing (8 karakter) wajib diisi.");
-			return;
-		}
-		_prefs.begin(PREFS_NS, false);
-		_prefs.putString("ssid", ssid);
-		_prefs.putString("pass", pass);
-		if (needCode) _prefs.putString("code", code);
-		_prefs.remove("err");
-		_prefs.end();
-		server.send(200, "text/html; charset=utf-8",
-		            F("<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'><body style='font-family:system-ui;padding:24px'>"
-		              "<h2>Tersimpan &#10003;</h2><p>Perangkat akan restart dan terhubung. Status di Nextree IoT berubah menjadi <b>Online</b> dalam beberapa detik.</p></body>"));
-		delay(1500);
-		ESP.restart();
-	});
-
-	// Captive portal: arahkan semua alamat (cek konektivitas OS) ke halaman utama.
-	server.onNotFound([&]() {
-		server.sendHeader("Location", String("http://") + ip.toString() + "/", true);
-		server.send(302, "text/plain", "");
-	});
-	server.begin();
-
 	uint32_t started = millis();
 	while (true) {
-		dns.processNextRequest();
-		server.handleClient();
 		checkResetButton();
 		bleService();
 		if (_ble.connected()) started = millis();  // jangan restart saat aplikasi sedang mengatur device
-		if (millis() - started > timeoutMs) {
-			NX_LOG("portal timeout, restart");
+		if (_ble.active() && millis() - started > SETUP_RESTART_MS) {
+			NX_LOG("belum ada setup, restart");
 			ESP.restart();
 		}
-		delay(2);
+		delay(10);
 	}
 }
 
@@ -510,7 +411,7 @@ bool NextreeIoT::pair(const String &code) {
 	int status = pairRequest(code, error);
 	if (status == 200) return true;
 	if (status == 401 || status == 403) {
-		// Kode tidak bisa dipakai lagi → kembali ke portal/Bluetooth dengan pesan.
+		// Kode tidak bisa dipakai lagi → kembali menunggu setup lewat Bluetooth, dengan pesan.
 		_prefs.begin(PREFS_NS, false);
 		_prefs.remove("code");
 		_prefs.putString("err", error);

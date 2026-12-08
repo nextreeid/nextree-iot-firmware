@@ -1,10 +1,10 @@
 # NextreeIoT — library ESP32 untuk Nextree IoT Cloud
 
-Hubungkan ESP32 ke [Nextree IoT Cloud](https://iot.nextree.id): setup WiFi & pairing lewat aplikasi mobile (Bluetooth) atau portal WiFi, data sensor realtime ke dashboard, kontrol relay dari web/aplikasi, dan riwayat data sesuai paket.
+Hubungkan ESP32 ke [Nextree IoT Cloud](https://iot.nextree.id): setup WiFi & pairing lewat aplikasi mobile (Bluetooth), data sensor realtime ke dashboard, kontrol relay dari web/aplikasi, dan riwayat data sesuai paket.
 
 - **Dependensi ringan:** [ArduinoJson](https://arduinojson.org) v7 dan [NimBLE-Arduino](https://github.com/h2zero/NimBLE-Arduino) 2.x (ikut terpasang dari Library Manager). Firebase diakses langsung via REST + streaming (tanpa library Firebase).
 - **Setup lewat aplikasi (Bluetooth):** buka aplikasi Nextree IoT → pilih device → pindai → isi WiFi; kode pairing dibuat otomatis. WiFi diuji dulu sebelum disimpan, jadi salah password tidak menghapus WiFi lama.
-- **Tanpa aplikasi:** device membuka WiFi `Nextree-XXXX`; isi WiFi rumah + kode pairing dari halaman device.
+- **Tanpa Bluetooth** (ESP32-S2 / `setBle(false)`): tanam WiFi & kredensial di sketch (`setWiFi` + `setCredentials`, contoh `ManualCredentials`).
 - **Kontrol realtime:** perintah relay diterima lewat stream (< 1 dtk), status terakhir diterapkan saat boot, lalu dikonfirmasi otomatis ke dashboard.
 - **Riwayat dengan store & forward:** sampel ditahan saat offline (default 120) dan dikirim per interval paket.
 - **Update OTA:** unggah `.bin` di Nextree IoT → device mengunduh, memverifikasi MD5, memasang, restart, lalu melapor.
@@ -16,7 +16,6 @@ Hubungkan ESP32 ke [Nextree IoT Cloud](https://iot.nextree.id): setup WiFi & pai
 2. Instal library ini lewat **Library Manager** (cari "NextreeIoT"; ArduinoJson & NimBLE-Arduino ikut terpasang) dan board **esp32** lewat Boards Manager.
 3. Di halaman device → **Firmware**, unduh sketch yang sudah disesuaikan dengan rangkaian device (atau buka contoh **QuickStart** untuk mencoba), lalu upload.
 4. Buka aplikasi **Nextree IoT** di HP → login → pilih device → **Atur lewat Bluetooth** → pilih `Nextree-XXXX` → isi WiFi → **Simpan**.
-   Tanpa aplikasi: sambungkan HP ke WiFi `Nextree-XXXX` → portal terbuka → isi WiFi + **kode pairing** dari halaman device.
 5. Status device berubah **Online**; data tampil di dashboard bawaan template.
 
 ```cpp
@@ -28,7 +27,7 @@ NextreeTimer sendTimer(5000);
 void setup() {
   pinMode(2, OUTPUT);
   iot.onControl("relay1", [](JsonVariantConst v) { digitalWrite(2, v.as<bool>()); });
-  iot.begin();                       // portal / WiFi / pairing / autentikasi
+  iot.begin();                       // setup Bluetooth / WiFi / pairing / autentikasi
 }
 
 void loop() {
@@ -48,7 +47,7 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di Nextree
 | Contoh | Isi |
 |---|---|
 | `QuickStart` | Tanpa sensor (suhu internal chip) + 1 relay — cocok dengan template *Demo* |
-| `ManualCredentials` | WiFi & kredensial ditanam di `secrets.h` (dari *Kredensial Manual*), tanpa portal |
+| `ManualCredentials` | WiFi & kredensial ditanam di `secrets.h` (dari *Kredensial Manual*), tanpa Bluetooth |
 | `Relay4Channel` | 4 relay (aktif LOW), status dipulihkan setelah listrik padam |
 | `DHT22Pump` | DHT22 + kelembapan tanah + pompa dengan failsafe lokal (butuh *DHT sensor library*) |
 | `PowerMonitorPZEM` | PZEM-004T v3: V/A/W/kWh/Hz/PF + proteksi daya (butuh *PZEM-004T-v30*) |
@@ -57,8 +56,8 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di Nextree
 
 | Fungsi | Keterangan |
 |---|---|
-| `setWiFi(ssid, pass)` | WiFi tetap (tanpa ini: dari portal, disimpan di NVS) |
-| `setCredentials(id, secret)` | Kredensial manual (tanpa ini: pairing lewat portal) |
+| `setWiFi(ssid, pass)` | WiFi tetap (tanpa ini: diatur lewat aplikasi, disimpan di NVS) |
+| `setCredentials(id, secret)` | Kredensial manual (tanpa ini: pairing lewat aplikasi) |
 | `onControl(key, fn)` | Handler perintah kontrol; `fn(JsonVariantConst)` — `v.as<bool>()`, `v.as<int>()`, `v.as<float>()`, `v.as<const char*>()` |
 | `write(key, value)` + `flush()` | Kirim nilai (float/int/bool/teks) |
 | `onStateChange(fn)` | `Provisioning`, `ConnectingWiFi`, `Pairing`, `Authenticating`, `Online`, `Offline`, `Suspended` |
@@ -107,7 +106,7 @@ Catatan:
 
 Device mengiklankan diri sebagai `Nextree-XXXX` (BLE, layanan `6e5a0001-8f3c-4a7b-9d2e-4e5854524545`) sepanjang waktu — saat belum dipasang, saat WiFi gagal, maupun saat online — sehingga WiFi bisa diganti tanpa reset pabrik.
 
-- **Belum dipasangkan:** siapa pun yang dekat bisa mengatur (sama seperti portal WiFi), kode pairing wajib.
+- **Belum dipasangkan:** siapa pun yang dekat bisa mengatur, kode pairing wajib.
 - **Sudah dipasangkan:** hanya pemilik. Aplikasi meminta bukti ke server (`POST /api/iot/devices/:id/ble-proof`) = HMAC-SHA256 dengan kunci SHA-256 secret device atas nonce acak per koneksi; device memverifikasinya sendiri. Salah 5× → sambung ulang.
 - **Simpan:** WiFi baru diuji dulu (≤ 25 dtk). Gagal → WiFi lama tetap dipakai dan aplikasi menampilkan alasannya (password salah / jaringan tidak ditemukan). Kode pairing dipakai langsung, hasilnya dilaporkan, lalu device restart.
 
@@ -116,14 +115,14 @@ Protokol (GATT, satu objek JSON per baris, karakteristik RX `…0002` write, TX 
 Catatan:
 
 - **Ukuran firmware:** dengan Bluetooth, firmware memakai ±1,27 MB (core 2.x) hingga ±1,4 MB (core 3.x/4.x). Partisi default board 4 MB hanya 1,25 MB per slot, sehingga muncul error *"text section exceeds available space"*. Pilih *Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA)* (PlatformIO: `board_build.partitions = min_spiffs.csv`). Berlaku untuk ESP32 klasik, S3, dan C3 dengan flash 4 MB.
-- **ESP32-S2** tidak punya Bluetooth: otomatis memakai portal WiFi saja. PlatformIO: tambahkan `lib_ignore = NimBLE-Arduino`.
+- **ESP32-S2** tidak punya Bluetooth: gunakan kredensial manual (`setWiFi` + `setCredentials`, contoh `ManualCredentials`). PlatformIO: tambahkan `lib_ignore = NimBLE-Arduino`.
 - Mematikan Bluetooth: `iot.setBle(false)` (runtime) atau build flag `-DNEXTREE_NO_BLE` + `lib_ignore = NimBLE-Arduino` (tanpa biaya flash).
 - Jangan memanggil `WiFi.setSleep(false)`: WiFi + Bluetooth bersamaan membutuhkan modem sleep.
 
 ## Perilaku
 
-- **Boot:** belum ada WiFi / kode pairing → portal + Bluetooth. WiFi tersimpan tapi gagal → **tidak** langsung ke portal: `loop()` terus mencoba (router mungkin belum menyala setelah listrik padam); portal dibuka setelah 3 menit gagal sejak menyala, lalu restart & mencoba lagi tiap 5 menit. WiFi tersimpan tidak pernah dihapus karena gagal terhubung.
-- **Pairing tertunda** (WiFi/server belum siap saat menyala) → dicoba ulang di `loop()`; kode tetap tersimpan. Kode salah/kedaluwarsa → portal + Bluetooth dengan pesan.
+- **Boot:** belum ada WiFi / kode pairing → menunggu setup lewat aplikasi (Bluetooth). WiFi tersimpan tapi gagal → `loop()` terus mencoba (router mungkin belum menyala setelah listrik padam); WiFi baru bisa diatur lewat aplikasi kapan saja. WiFi tersimpan tidak pernah dihapus karena gagal terhubung.
+- **Pairing tertunda** (WiFi/server belum siap saat menyala) → dicoba ulang di `loop()`; kode tetap tersimpan. Kode salah/kedaluwarsa → kembali menunggu setup lewat aplikasi, dengan pesan.
 - **Kredensial ditolak** (secret dirotasi / device dihapus) 3× berturut-turut → kembali ke mode pairing dengan pesan (sekali gagal karena gangguan server tidak menghapus kredensial).
 - **Device dinonaktifkan / langganan habis** → status `Suspended`, mencoba ulang berkala (maks. 5 menit).
 - **Offline** → sampel ditahan (`NEXTREE_MAX_PENDING_SAMPLES`, default 120), dikirim saat online.

@@ -1,8 +1,7 @@
 /*
  * NextreeIoT — library ESP32 untuk Nextree IoT Cloud (https://iot.nextree.id)
  *
- * - Setup WiFi & pairing lewat aplikasi Nextree IoT (Bluetooth LE), portal WiFi (SoftAP "Nextree-XXXX"),
- *   atau kredensial manual.
+ * - Setup WiFi & pairing lewat aplikasi Nextree IoT (Bluetooth LE) atau kredensial manual.
  * - Data live ke Firebase RTDB, perintah kontrol (relay) lewat streaming SSE.
  * - Riwayat dikirim berkala ke /api/device/ingest (store & forward saat offline).
  * - Update firmware OTA dari Nextree IoT (unduh, verifikasi MD5, flash, restart, lapor status).
@@ -24,7 +23,7 @@
 #define NEXTREE_API_URL "https://api.nextree.id"
 #endif
 
-#define NEXTREE_IOT_VERSION "0.3.1"
+#define NEXTREE_IOT_VERSION "0.4.0"
 
 /** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
 #ifndef NEXTREE_MAX_PENDING_SAMPLES
@@ -33,7 +32,7 @@
 
 enum class NextreeState : uint8_t {
 	Idle,
-	Provisioning,   // portal WiFi aktif, menunggu pengguna
+	Provisioning,   // menunggu setup lewat aplikasi (Bluetooth)
 	ConnectingWiFi,
 	Pairing,
 	Authenticating,
@@ -77,9 +76,9 @@ public:
 	NextreeIoT();
 
 	// ------------------------------------------------------------ konfigurasi (sebelum begin)
-	/** WiFi tetap. Tanpa ini, WiFi diambil dari portal (disimpan di NVS). */
+	/** WiFi tetap. Tanpa ini, WiFi diatur lewat aplikasi (Bluetooth) dan disimpan di NVS. */
 	void setWiFi(const char *ssid, const char *password);
-	/** Kredensial manual dari Nextree IoT (Device → Kredensial Manual). Tanpa ini, pairing lewat portal. */
+	/** Kredensial manual dari Nextree IoT (Device → Kredensial Manual). Tanpa ini, pairing lewat aplikasi (Bluetooth). */
 	void setCredentials(const char *deviceId, const char *deviceSecret);
 	void setApiUrl(const char *url);
 	void setFirmwareVersion(const char *version);
@@ -90,8 +89,10 @@ public:
 	void setRootCA(const char *pem);
 	/** Tombol reset pabrik (tahan `holdMs`). Default GPIO0 (BOOT), 5 detik. `-1` = nonaktif. */
 	void setResetButton(int pin, uint32_t holdMs = 5000);
-	/** Prefix nama SoftAP portal (default "Nextree" → "Nextree-A1B2"). */
-	void setPortalName(const char *prefix);
+	/** Prefix nama Bluetooth (default "Nextree" → "Nextree-A1B2"). */
+	void setSetupName(const char *prefix);
+	/** @deprecated Portal WiFi dihapus di 0.4.0; sama dengan `setSetupName`. */
+	void setPortalName(const char *prefix) { setSetupName(prefix); }
 	/** Tulis balik nilai kontrol ke `state` setelah handler dijalankan (default true). */
 	void setAutoAck(bool enabled);
 
@@ -115,9 +116,9 @@ public:
 
 	// ------------------------------------------------------------------- siklus hidup
 	/**
-	 * Hubungkan WiFi, pairing/autentikasi, mulai streaming. Belum ada WiFi / kode pairing → portal WiFi +
-	 * Bluetooth (blocking sampai disimpan). WiFi tersimpan tapi gagal terhubung → kembali `false`, `loop()`
-	 * terus mencoba (portal dibuka bila tetap gagal beberapa menit sejak menyala).
+	 * Hubungkan WiFi, pairing/autentikasi, mulai streaming. Belum ada WiFi / kode pairing → menunggu setup
+	 * lewat aplikasi Nextree IoT (Bluetooth, blocking sampai disimpan). WiFi tersimpan tapi gagal terhubung
+	 * → kembali `false`, `loop()` terus mencoba; WiFi baru bisa diatur lewat aplikasi kapan saja.
 	 */
 	bool begin();
 	/** Panggil sesering mungkin di `loop()` — hindari `delay()` panjang. */
@@ -170,7 +171,7 @@ private:
 	const char *_rootCA = nullptr;
 	int _resetPin = 0;
 	uint32_t _resetHoldMs = 5000;
-	String _portalPrefix = "Nextree";
+	String _setupPrefix = "Nextree";
 	bool _autoAck = true;
 	std::vector<ControlHandler> _handlers;
 	NextreeStateHandler _stateHandler;
@@ -220,7 +221,6 @@ private:
 
 	// ketahanan koneksi
 	uint32_t _wifiDownSince = 0;  // millis (0 = terhubung)
-	bool _wifiEverConnected = false;
 	bool _timeConfigured = false;
 	uint8_t _authRejects = 0;     // 401 berturut-turut sebelum kredensial dihapus
 
@@ -238,7 +238,7 @@ private:
 	bool tryWiFi(const String &ssid, const String &pass, uint32_t timeoutMs, String &error);
 	void onWiFiUp();
 	String setupName();
-	void runPortal(const String &message, uint32_t timeoutMs);
+	void waitForSetup(const String &message);
 	bool pair(const String &code);
 	int pairRequest(const String &code, String &error);
 	bool authenticate();

@@ -1,5 +1,5 @@
 /*
- * NextreeIoT — kredensial manual (tanpa portal pairing)
+ * NextreeIoT — kredensial manual (tanpa setup Bluetooth, mis. ESP32-S2)
  *
  * Untuk pengembang: WiFi & kredensial ditanam di sketch.
  * Ambil kredensial di console → Device → pilih device → "Kredensial Manual",

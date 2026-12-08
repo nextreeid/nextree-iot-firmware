@@ -1,7 +1,7 @@
 {
   "name": "NextreeIoT",
-  "version": "0.3.1",
-  "description": "Hubungkan ESP32 ke Nextree IoT Cloud: setup WiFi & pairing lewat aplikasi (Bluetooth) atau portal WiFi, data realtime (Firebase RTDB), kontrol relay, riwayat dengan store & forward, dan OTA.",
+  "version": "0.4.0",
+  "description": "Hubungkan ESP32 ke Nextree IoT Cloud: setup WiFi & pairing lewat aplikasi (Bluetooth), data realtime (Firebase RTDB), kontrol relay, riwayat dengan store & forward, dan OTA.",
   "keywords": [
     "iot",
     "esp32",

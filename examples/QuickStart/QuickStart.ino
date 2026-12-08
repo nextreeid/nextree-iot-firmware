@@ -5,8 +5,9 @@
  *   temp (sensor, °C) · hum (sensor, %) · relay1 (kontrol, boolean)
  *
  * 1. Di console.nextree.id → Device → Tambah Device → template "Demo: Suhu + Relay".
- * 2. Upload sketch ini, lalu sambungkan HP ke WiFi "Nextree-XXXX".
- * 3. Isi WiFi rumah + kode pairing di portal yang terbuka. Selesai.
+ * 2. Upload sketch ini (Partition Scheme: Minimal SPIFFS untuk flash 4 MB).
+ * 3. Buka aplikasi Nextree IoT di HP → pilih device → Atur lewat Bluetooth → "Nextree-XXXX" →
+ *    isi WiFi → Simpan. Selesai.
  *
  * Suhu memakai sensor internal chip (perkiraan), kelembapan disimulasikan.
  */
