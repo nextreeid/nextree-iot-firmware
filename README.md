@@ -49,6 +49,7 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di Nextree
 | `QuickStart` | Tanpa sensor (suhu internal chip) + 1 relay — cocok dengan template *Demo* |
 | `ManualCredentials` | WiFi & kredensial ditanam di `secrets.h` (dari *Kredensial Manual*), tanpa Bluetooth |
 | `Relay4Channel` | 4 relay (aktif LOW), status dipulihkan setelah listrik padam |
+| `RobotCar` | Mobil 2 roda (L298N) + relay lampu untuk template *Robot Car* / widget Kemudi; motor berhenti saat offline & setelah batas waktu jalan |
 | `DHT22Pump` | DHT22 + kelembapan tanah + pompa dengan failsafe lokal (butuh *DHT sensor library*) |
 | `PowerMonitorPZEM` | PZEM-004T v3: V/A/W/kWh/Hz/PF + proteksi daya (butuh *PZEM-004T-v30*) |
 
