@@ -115,7 +115,7 @@ Protokol (GATT, satu objek JSON per baris, karakteristik RX `…0002` write, TX 
 
 Catatan:
 
-- **ESP32 klasik (4 MB):** firmware dengan Bluetooth memakai ±1,27 MB — partisi default (1,25 MB/slot) sangat sempit. Pilih *Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA)* (PlatformIO: `board_build.partitions = min_spiffs.csv`). ESP32-S3/C3 tidak terpengaruh.
+- **Ukuran firmware:** dengan Bluetooth, firmware memakai ±1,27 MB (core 2.x) hingga ±1,4 MB (core 3.x/4.x). Partisi default board 4 MB hanya 1,25 MB per slot, sehingga muncul error *"text section exceeds available space"*. Pilih *Tools → Partition Scheme → Minimal SPIFFS (1.9MB APP with OTA)* (PlatformIO: `board_build.partitions = min_spiffs.csv`). Berlaku untuk ESP32 klasik, S3, dan C3 dengan flash 4 MB.
 - **ESP32-S2** tidak punya Bluetooth: otomatis memakai portal WiFi saja. PlatformIO: tambahkan `lib_ignore = NimBLE-Arduino`.
 - Mematikan Bluetooth: `iot.setBle(false)` (runtime) atau build flag `-DNEXTREE_NO_BLE` + `lib_ignore = NimBLE-Arduino` (tanpa biaya flash).
 - Jangan memanggil `WiFi.setSleep(false)`: WiFi + Bluetooth bersamaan membutuhkan modem sleep.

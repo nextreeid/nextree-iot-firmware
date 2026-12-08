@@ -9,6 +9,8 @@
 #include <esp_mac.h>
 #include <mbedtls/md.h>
 #include <sys/time.h>
+#include <string.h>
+#include <vector>
 
 #define NX_LOG(fmt, ...) Serial.printf("[Nextree] " fmt "\n", ##__VA_ARGS__)
 
@@ -1188,10 +1190,23 @@ String sha256Hex(const String &value) {
 	return toHex(out, sizeof(out));
 }
 
+// HMAC-SHA256 (RFC 2104) di atas `mbedtls_md` saja: `mbedtls_md_hmac` tidak tersedia di semua
+// versi core (mis. Arduino-ESP32 3.x dengan mbedTLS 3 "MD light").
 String hmacSha256Hex(const String &key, const String &message) {
-	uint8_t out[32];
-	mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const unsigned char *)key.c_str(), key.length(),
-	                (const unsigned char *)message.c_str(), message.length(), out);
+	const mbedtls_md_info_t *sha = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+	const size_t BLOCK = 64;
+	uint8_t k[BLOCK] = {0};
+	if (key.length() > BLOCK) mbedtls_md(sha, (const unsigned char *)key.c_str(), key.length(), k);
+	else memcpy(k, key.c_str(), key.length());
+
+	std::vector<uint8_t> buf(BLOCK + (message.length() > 32 ? message.length() : 32));
+	uint8_t inner[32], out[32];
+	for (size_t i = 0; i < BLOCK; i++) buf[i] = k[i] ^ 0x36;
+	memcpy(buf.data() + BLOCK, message.c_str(), message.length());
+	mbedtls_md(sha, buf.data(), BLOCK + message.length(), inner);
+	for (size_t i = 0; i < BLOCK; i++) buf[i] = k[i] ^ 0x5c;
+	memcpy(buf.data() + BLOCK, inner, sizeof(inner));
+	mbedtls_md(sha, buf.data(), BLOCK + sizeof(inner), out);
 	return toHex(out, sizeof(out));
 }
 
