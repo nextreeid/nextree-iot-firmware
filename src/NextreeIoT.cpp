@@ -606,7 +606,13 @@ bool NextreeIoT::openStream() {
 
 	for (int redirect = 0; redirect < 2; redirect++) {
 		secure(_stream);
+		// Core 3.x: Stream::setTimeout dalam milidetik; core 2.x: WiFiClient::setTimeout dalam detik.
+		// Salah satuan (10 ms) membuat status line terbaca kosong → "stream: HTTP 0".
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+		_stream.setTimeout(10000);
+#else
 		_stream.setTimeout(10);
+#endif
 		if (!_stream.connect(host.c_str(), 443)) {
 			char tlsError[96] = {0};
 			int code = _stream.lastError(tlsError, sizeof(tlsError));
