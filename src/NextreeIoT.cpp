@@ -625,8 +625,21 @@ bool NextreeIoT::openStream() {
 		_stream.print(String("GET ") + path + " HTTP/1.1\r\nHost: " + host +
 		              "\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n");
 
+		// Tunggu balasan secara eksplisit (tidak bergantung pada satuan Stream::setTimeout di tiap versi core).
+		uint32_t waitStart = millis();
+		while (_stream.connected() && !_stream.available() && millis() - waitStart < 10000) delay(10);
+		uint32_t waited = millis() - waitStart;
+		bool gotReply = _stream.available() > 0;
 		String statusLine = _stream.readStringUntil('\n');
-		int status = statusLine.length() > 12 ? statusLine.substring(9, 12).toInt() : 0;
+		statusLine.trim();
+		int status = statusLine.startsWith("HTTP/") && statusLine.length() >= 12 ? statusLine.substring(9, 12).toInt() : 0;
+		if (status == 0) {
+			char tlsError[96] = {0};
+			int code = _stream.lastError(tlsError, sizeof(tlsError));
+			NX_LOG("stream: tidak ada status HTTP — %s setelah %u ms, koneksi %s, balasan \"%s\", TLS %d: %s",
+			       gotReply ? "ada data" : "tidak ada data", (unsigned)waited, _stream.connected() ? "terbuka" : "TERPUTUS",
+			       statusLine.c_str(), code, tlsError);
+		}
 		String location;
 		_streamChunked = false;
 		while (_stream.connected()) {
