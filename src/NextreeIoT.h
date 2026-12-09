@@ -23,7 +23,7 @@
 #define NEXTREE_API_URL "https://api.nextree.id"
 #endif
 
-#define NEXTREE_IOT_VERSION "0.5.0"
+#define NEXTREE_IOT_VERSION "0.5.1"
 
 /** Maksimal sampel riwayat yang ditahan di RAM saat offline / menunggu jadwal kirim. */
 #ifndef NEXTREE_MAX_PENDING_SAMPLES
