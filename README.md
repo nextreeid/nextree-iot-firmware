@@ -72,7 +72,8 @@ Key di `write()` / `onControl()` harus sama dengan **key datastream** di Nextree
 | `onOtaRequest(fn)` | `fn(const char* version) → bool`; `false` = tunda (ditanya lagi 1 menit kemudian) |
 | `onOtaProgress(fn)` | `fn(size_t written, size_t total)` selama unduhan |
 | `checkOta()` | Paksa cek update sekarang (normalnya otomatis) |
-| `setRootCA(pem)` | Verifikasi sertifikat TLS (lihat Keamanan) |
+| `setRootCA(pem)` | Root CA khusus untuk verifikasi TLS (default: bundle CA publik bawaan — lihat Keamanan) |
+| `setInsecureTls()` | **Hanya pengembangan**: matikan verifikasi sertifikat TLS |
 | `setApiUrl(url)` | Default `https://api.nextree.id` (atau `#define NEXTREE_API_URL`) |
 | `factoryReset()` | Hapus WiFi & kredensial, restart ke mode pairing |
 
@@ -156,7 +157,13 @@ Buka Serial Monitor (115200), tekan RESET, lalu klik saklar di dashboard:
 
 ## Keamanan
 
-Secara default koneksi TLS **tidak memverifikasi sertifikat** (`setInsecure`) agar langsung jalan. Untuk produksi, berikan root CA dengan `iot.setRootCA(pem)` yang mencakup penerbit `api.nextree.id` (Cloudflare), `*.firebasedatabase.app` / `*.firebaseio.com`, `identitytoolkit.googleapis.com`, dan `securetoken.googleapis.com` (Google Trust Services). Kredensial device disimpan di NVS — lindungi akses fisik bila perlu (flash encryption ESP32).
+Sejak 0.5.1 koneksi TLS **memverifikasi sertifikat** secara default memakai bundle CA publik yang sudah tertanam di ESP-IDF (seperti browser) — tidak perlu konfigurasi untuk server Nextree, dan tetap jalan bila Cloudflare/Google berganti CA. Versi sebelumnya memakai `setInsecure` (tanpa verifikasi).
+
+- `iot.setRootCA(pem)` — pakai root CA sendiri (mis. server pribadi).
+- `iot.setInsecureTls()` — **hanya untuk pengembangan** (server lokal self-signed). Jangan dipakai di produksi: device secret dan token bisa disadap di jaringan tidak tepercaya.
+- Bundle memakai ±64 KB flash. Bila flash sangat sempit, build flag `-DNEXTREE_TLS_NO_CA_BUNDLE` membuangnya — lalu **wajib** `setRootCA()` (tanpa itu koneksi ditolak, tidak jatuh ke mode tanpa verifikasi).
+
+Update OTA hanya di-flash bila checksum cocok: SHA-256 (server Nextree mengirimnya) dan/atau MD5. Tawaran tanpa checksum ditolak. Kredensial device disimpan di NVS — lindungi akses fisik bila perlu (flash encryption ESP32).
 
 ## Kompatibilitas
 

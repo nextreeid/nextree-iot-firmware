@@ -4,7 +4,7 @@
  * - Setup WiFi & pairing lewat aplikasi Nextree IoT (Bluetooth LE) atau kredensial manual.
  * - Data live ke Firebase RTDB, perintah kontrol (relay) lewat streaming SSE.
  * - Riwayat dikirim berkala ke /api/device/ingest (store & forward saat offline).
- * - Update firmware OTA dari Nextree IoT (unduh, verifikasi MD5, flash, restart, lapor status).
+ * - Update firmware OTA dari Nextree IoT (unduh, verifikasi SHA-256/MD5, flash, restart, lapor status).
  *
  * Dependensi: ArduinoJson v7, NimBLE-Arduino 2.x (setup Bluetooth). Core: Arduino-ESP32 2.x / 3.x / 4.x.
  */
@@ -83,10 +83,15 @@ public:
 	void setApiUrl(const char *url);
 	void setFirmwareVersion(const char *version);
 	/**
-	 * Root CA (PEM) untuk verifikasi TLS. Bila tidak diisi, koneksi TLS TIDAK memverifikasi sertifikat
-	 * (mudah untuk mulai, tetapi rawan penyadapan di jaringan tidak tepercaya). Lihat README.
+	 * Root CA (PEM) khusus untuk verifikasi TLS. Bila tidak diisi, sertifikat diverifikasi dengan
+	 * bundle CA publik bawaan ESP-IDF (sama seperti browser) — tidak perlu apa-apa untuk server Nextree.
 	 */
 	void setRootCA(const char *pem);
+	/**
+	 * HANYA untuk pengembangan (mis. server lokal dengan sertifikat self-signed): matikan verifikasi
+	 * sertifikat TLS. Jangan dipakai di produksi — device secret & token bisa disadap. Lihat README.
+	 */
+	void setInsecureTls(bool insecure = true);
 	/** Tombol reset pabrik (tahan `holdMs`). Default GPIO0 (BOOT), 5 detik. `-1` = nonaktif. */
 	void setResetButton(int pin, uint32_t holdMs = 5000);
 	/** Prefix nama Bluetooth (default "Nextree" → "Nextree-A1B2"). */
@@ -166,7 +171,7 @@ private:
 		NextreeControlHandler fn;
 	};
 	struct OtaOffer {
-		String id, version, md5, url;
+		String id, version, md5, sha256, url;
 		size_t size = 0;
 	};
 
@@ -178,6 +183,7 @@ private:
 	String _deviceId, _deviceSecret;
 	bool _credsFixed = false;
 	const char *_rootCA = nullptr;
+	bool _insecureTls = false;
 	int _resetPin = 0;
 	uint32_t _resetHoldMs = 5000;
 	String _setupPrefix = "Nextree";

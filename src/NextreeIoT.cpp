@@ -66,6 +66,7 @@ void NextreeIoT::setApiUrl(const char *url) {
 
 void NextreeIoT::setFirmwareVersion(const char *version) { _fw = version; }
 void NextreeIoT::setRootCA(const char *pem) { _rootCA = pem; }
+void NextreeIoT::setInsecureTls(bool insecure) { _insecureTls = insecure; }
 void NextreeIoT::setResetButton(int pin, uint32_t holdMs) {
 	_resetPin = pin;
 	_resetHoldMs = holdMs;
@@ -223,7 +224,10 @@ void NextreeIoT::loop() {
 	}
 
 	if (now - _lastHeartbeat > _heartbeatSec * 1000UL) sendHeartbeat(true);
-	if (!_samples.empty() && now - _lastIngest > _ingestIntervalSec * 1000UL && now > _ingestBackoffUntil) sendIngest();
+	// Backoff memakai selisih bertanda (aman saat millis() melimpah ±49 hari) dan dikosongkan begitu
+	// lewat — nilai lama yang dibiarkan bisa terbaca "masa depan" lagi setelah ±24,8 hari.
+	if (_ingestBackoffUntil && (int32_t)(now - _ingestBackoffUntil) >= 0) _ingestBackoffUntil = 0;
+	if (!_samples.empty() && now - _lastIngest > _ingestIntervalSec * 1000UL && !_ingestBackoffUntil) sendIngest();
 }
 
 // ============================================================================ WiFi
@@ -360,9 +364,28 @@ void NextreeIoT::waitForSetup(const String &message) {
 
 // ======================================================================= HTTP & TLS
 
+// Bundle CA publik yang sudah tertanam di ESP-IDF (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE, libmbedtls),
+// ±64 KB flash. Build flag -DNEXTREE_TLS_NO_CA_BUNDLE membuangnya: wajib setRootCA() (tetap aman —
+// tanpa root CA koneksi ditolak, bukan jatuh ke tanpa verifikasi).
+#ifndef NEXTREE_TLS_NO_CA_BUNDLE
+extern const uint8_t nextree_ca_bundle_start[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t nextree_ca_bundle_end[] asm("_binary_x509_crt_bundle_end");
+#endif
+
 void NextreeIoT::secure(WiFiClientSecure &client) {
-	if (_rootCA) client.setCACert(_rootCA);
-	else client.setInsecure();
+	if (_insecureTls) {
+		client.setInsecure();
+	} else if (_rootCA) {
+		client.setCACert(_rootCA);
+	} else {
+#ifdef NEXTREE_TLS_NO_CA_BUNDLE
+		NX_LOG("TLS: NEXTREE_TLS_NO_CA_BUNDLE aktif tetapi setRootCA() belum dipanggil — koneksi akan ditolak");
+#elif defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+		client.setCACertBundle(nextree_ca_bundle_start, nextree_ca_bundle_end - nextree_ca_bundle_start);
+#else
+		client.setCACertBundle(nextree_ca_bundle_start);
+#endif
+	}
 }
 
 int NextreeIoT::request(const String &url, const char *method, const String &body, String &response,
@@ -796,7 +819,16 @@ void NextreeIoT::pushSample(const String &dataJson) {
 void NextreeIoT::sendIngest() {
 	_lastIngest = millis();
 	size_t count = min<size_t>(_samples.size(), 500);
-	String body = "{\"samples\":[";
+	// Satu alokasi untuk seluruh body: menyambung ratusan sampel tanpa reserve() memecah heap tepat
+	// sebelum handshake TLS (±40 KB) — gagal alokasi setelah lama offline.
+	size_t bytes = 16;
+	for (size_t i = 0; i < count; i++) bytes += _samples[i].length() + 1;
+	String body;
+	if (!body.reserve(bytes)) {
+		NX_LOG("memori tidak cukup untuk %u sampel — kirim sebagian", (unsigned)count);
+		count = max<size_t>(1, count / 4);
+	}
+	body += "{\"samples\":[";
 	for (size_t i = 0; i < count; i++) {
 		if (i) body += ',';
 		body += _samples[i];
@@ -819,7 +851,7 @@ void NextreeIoT::sendIngest() {
 		JsonDocument doc;
 		deserializeJson(doc, resp);
 		uint32_t wait = doc["meta"]["details"]["retryAfterSec"] | 10;
-		_ingestBackoffUntil = millis() + wait * 1000UL;
+		_ingestBackoffUntil = (millis() + wait * 1000UL) | 1;
 		return;
 	}
 	NX_LOG("kirim riwayat gagal (HTTP %d) — %u sampel ditahan", status, (unsigned)_samples.size());
@@ -828,7 +860,7 @@ void NextreeIoT::sendIngest() {
 		closeStream();
 		return;
 	}
-	_ingestBackoffUntil = millis() + 30000UL;
+	_ingestBackoffUntil = (millis() + 30000UL) | 1;
 }
 
 // ========================================================================== reset
@@ -860,12 +892,29 @@ namespace {
 /** Stream tujuan `HTTPClient::writeToStream` (menangani chunked) → tulis ke partisi OTA. */
 class OtaSink : public Stream {
 public:
-	OtaSink(size_t total, const NextreeOtaProgressHandler &progress) : _total(total), _progress(progress) {}
+	OtaSink(size_t total, const NextreeOtaProgressHandler &progress) : _total(total), _progress(progress) {
+		mbedtls_md_init(&_sha);
+		_hashing = mbedtls_md_setup(&_sha, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) == 0 &&
+		           mbedtls_md_starts(&_sha) == 0;
+	}
+	~OtaSink() { mbedtls_md_free(&_sha); }
 	size_t written = 0;
+
+	/** SHA-256 (hex kecil) dari byte yang benar-benar ditulis ke flash; kosong bila hash gagal. */
+	String sha256Hex() {
+		if (!_hashing) return "";
+		uint8_t out[32];
+		if (mbedtls_md_finish(&_sha, out) != 0) return "";
+		_hashing = false;
+		char hex[65];
+		for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", out[i]);
+		return String(hex);
+	}
 
 	size_t write(uint8_t b) override { return write(&b, 1); }
 	size_t write(const uint8_t *buf, size_t len) override {
 		size_t n = Update.write(const_cast<uint8_t *>(buf), len);
+		if (_hashing && n) mbedtls_md_update(&_sha, buf, n);
 		written += n;
 		uint8_t pct = _total ? (uint8_t)(written * 100 / _total) : 0;
 		if (pct != _lastPct) {
@@ -884,6 +933,8 @@ private:
 	size_t _total;
 	const NextreeOtaProgressHandler &_progress;
 	uint8_t _lastPct = 0;
+	mbedtls_md_context_t _sha;
+	bool _hashing = false;
 };
 }  // namespace
 
@@ -901,6 +952,8 @@ void NextreeIoT::parseOtaOffer(JsonVariantConst offer) {
 	_ota.id = id;
 	_ota.version = offer["version"] | "";
 	_ota.md5 = offer["md5"] | "";
+	_ota.sha256 = offer["sha256"] | "";
+	_ota.sha256.toLowerCase();
 	_ota.url = offer["url"] | "";
 	_ota.size = offer["size"] | 0;
 }
@@ -1010,6 +1063,14 @@ bool NextreeIoT::downloadAndFlash(const OtaOffer &offer, String &error, bool &pe
 		permanent = true;
 		return false;
 	}
+	// Image tanpa checksum tidak pernah di-flash (dulu MD5 dilewati diam-diam bila kosong).
+	const bool hasSha = offer.sha256.length() == 64;
+	const bool hasMd5 = offer.md5.length() == 32;
+	if (!hasSha && !hasMd5) {
+		error = "tawaran update tanpa checksum — ditolak";
+		permanent = true;
+		return false;
+	}
 	WiFiClientSecure client;
 	secure(client);
 	HTTPClient http;
@@ -1041,7 +1102,7 @@ bool NextreeIoT::downloadAndFlash(const OtaOffer &offer, String &error, bool &pe
 		http.end();
 		return false;
 	}
-	if (offer.md5.length() == 32) Update.setMD5(offer.md5.c_str());
+	if (hasMd5) Update.setMD5(offer.md5.c_str());
 
 	OtaSink sink(offer.size, _otaProgressHandler);
 	int result = http.writeToStream(&sink);
@@ -1050,6 +1111,15 @@ bool NextreeIoT::downloadAndFlash(const OtaOffer &offer, String &error, bool &pe
 		Update.abort();
 		error = "unduhan terputus (" + String((unsigned)sink.written) + " / " + String((unsigned)offer.size) + " byte)";
 		return false;
+	}
+	if (hasSha) {
+		String actual = sink.sha256Hex();
+		if (actual != offer.sha256) {
+			Update.abort();  // partisi baru tidak diaktifkan
+			error = actual.isEmpty() ? "gagal menghitung SHA-256" : "SHA-256 firmware tidak cocok — update ditolak";
+			permanent = !actual.isEmpty();
+			return false;
+		}
 	}
 	if (!Update.end()) {
 		error = String("verifikasi firmware gagal: ") + Update.errorString();
