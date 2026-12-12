@@ -751,10 +751,14 @@ void NextreeIoT::handleStreamEvent(const String &event, const String &data) {
 
 	if (path == "/") {
 		if (!payload.is<JsonObjectConst>()) return;
+		// Terapkan semua kontrol dulu, baru satu ack. flush() = HTTPS blocking (ratusan ms): bila dipanggil
+		// per key, motor_a sudah jalan sementara motor_b menunggu ack motor_a selesai (Kemudi tidak serempak).
+		bool ack = false;
 		for (JsonPairConst kv : payload.as<JsonObjectConst>()) {
 			if (strcmp(kv.key().c_str(), "_ota") == 0) _otaCheck = true;  // update dikirim / dibatalkan dari Nextree IoT
-			else applyControl(String(kv.key().c_str()), kv.value(), snapshot);
+			else ack |= applyControl(String(kv.key().c_str()), kv.value(), snapshot);
 		}
+		if (ack) flush();
 		return;
 	}
 	if (path == "/_ota" || path.startsWith("/_ota/")) {
@@ -765,28 +769,28 @@ void NextreeIoT::handleStreamEvent(const String &event, const String &data) {
 	String key = path.substring(1);
 	int slash = key.indexOf('/');
 	if (slash >= 0) return;
-	applyControl(key, payload, false);
+	if (applyControl(key, payload, false)) flush();
 }
 
-void NextreeIoT::applyControl(const String &key, JsonVariantConst value, bool force) {
-	if (key.startsWith("_") || value.isNull()) return;
+/** Jalankan handler kontrol. Mengembalikan true bila ack menunggu di `_pending` — pemanggil yang flush(). */
+bool NextreeIoT::applyControl(const String &key, JsonVariantConst value, bool force) {
+	if (key.startsWith("_") || value.isNull()) return false;
 	for (auto &h : _handlers) {
 		if (h.key != key) continue;
 		String incoming, cached;
 		serializeJson(value, incoming);
 		serializeJson(_controlCache[key], cached);
-		if (!force && incoming == cached) return;
+		if (!force && incoming == cached) return false;
 		_controlCache[key].set(value);
 		NX_LOG("kontrol %s = %s", key.c_str(), incoming.c_str());
 		h.fn(value);
-		if (_autoAck) {
-			_pending[key].set(value);
-			flush();
-		}
-		return;
+		if (!_autoAck) return false;
+		_pending[key].set(value);
+		return true;
 	}
 	// Key dashboard tidak cocok dengan sketch — sebab umum "saklar tidak berpengaruh".
 	NX_LOG("kontrol %s diabaikan — tidak ada iot.onControl(\"%s\") di sketch", key.c_str(), key.c_str());
+	return false;
 }
 
 // ============================================================================= data

@@ -274,7 +274,7 @@ private:
 	void pollStream();
 	void handleStreamLine(const String &line);
 	void handleStreamEvent(const String &event, const String &data);
-	void applyControl(const String &key, JsonVariantConst value, bool force);
+	bool applyControl(const String &key, JsonVariantConst value, bool force);
 
 	void sendHeartbeat(bool online);
 	void pushSample(const String &dataJson);
